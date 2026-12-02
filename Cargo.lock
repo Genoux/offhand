@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "offhand"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -1489,6 +1489,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "whatlang",

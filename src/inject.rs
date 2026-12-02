@@ -11,6 +11,8 @@ use evdev::{AttributeSet, KeyEvent};
 use std::sync::atomic::AtomicUsize;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -19,6 +21,9 @@ use std::time::Instant;
 use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Options, Source};
 #[cfg(target_os = "linux")]
 use wl_clipboard_rs::paste::{self, ClipboardType, MimeType as PasteMime, Seat};
+
+#[cfg(target_os = "linux")]
+mod selection;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -73,28 +78,29 @@ const CLIPBOARD_BUDGET: Duration = Duration::from_millis(500);
 #[cfg(target_os = "linux")]
 const FOCUS_BUDGET: Duration = Duration::from_millis(200);
 
-/// How long to leave the transcript on the clipboard before putting back
-/// whatever was there before, once the paste chord has been sent.
+/// The soonest the user's clipboard comes back after the paste chord.
 ///
-/// `wl_clipboard_rs::copy` hands the data over on request, in the background,
-/// with no signal back here when that request actually happens - the target
-/// app has to receive the keystroke, decide to paste, and ask the compositor
-/// for the data. Restore too soon and the old content replaces the transcript
-/// before the app ever reads it: the chord fires, nothing appears, and this
-/// code reports success because sending the keystroke is all it checked.
+/// The app the chord reaches has to receive it, decide to paste, and ask for
+/// the data. Restore before that and the app reads the old clipboard instead:
+/// the chord fires, the transcript never appears, and nothing reports a
+/// failure. On a Mac this delay is the whole rule, because nothing says when
+/// the pasteboard was read. On Linux it is a floor under the read itself - see
+/// [`wait_for_the_paste`].
 ///
-/// So the value is a margin over "how long does a consumer take to ask".
-/// Measured on this machine with `wl-copy --paste-once`, timing the copy until
-/// its first read: 25ms, 17ms, 18ms. The timer starts after Offhand's keyboard has
-/// finished emitting the chord, or after an optional compositor route has
-/// acknowledged it, so it covers the target app's react-and-ask time rather
-/// than modifier waiting. 500ms is a 20x margin on that.
-///
-/// It used to be 3s, which was safe and wrong: a 3s window is long enough for
-/// someone to finish dictating, reach for Ctrl+V, and paste the transcript
-/// back over the image they had copied. The clipboard is the user's, not
-/// Offhand's, and the whole point of snapshotting it is to hand it back promptly.
-const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(500);
+/// Below it is the app's react-and-ask time, 17-25ms measured here. Above it
+/// is a person who copied an image, dictated, and is waiting with Ctrl+V
+/// ready, about a reaction time (~200ms) after the text appears. It was 3s and
+/// then 500ms, both later than that hand: clipse's history put the image back
+/// 546-694ms after the transcript on every dictation for two weeks, and a
+/// paste inside that window pasted the transcript a second time.
+const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(150);
+
+/// How long to wait for the paste to read the transcript before restoring
+/// anyway. Nothing reads when the chord was eaten, and then the transcript
+/// would otherwise stand in for the user's clipboard until they next copy.
+/// Long enough for an app busy when the key arrived.
+#[cfg(target_os = "linux")]
+const PASTE_READ_WAIT: Duration = Duration::from_secs(1);
 
 /// Numbers each injection, so a restore can tell whether its dictation still
 /// owns what [`PUT_ASIDE`] holds.
@@ -130,6 +136,47 @@ fn give_back(generation: usize, restore: impl FnOnce(Saved)) {
     let mut slot = put_aside_slot();
     if let Some((_, saved)) = slot.take_if(|(owner, _)| *owner == generation) {
         restore(saved);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum Paste {
+    /// Something asked for the transcript after the chord: the paste.
+    Read,
+    /// Nothing did - the chord was eaten, or the app is busier than
+    /// [`PASTE_READ_WAIT`].
+    Unread,
+    /// Something else took the clipboard first, and putting the old one back
+    /// would overwrite it.
+    Replaced,
+}
+
+/// Wait until the paste has read the transcript, so the user's clipboard comes
+/// back right behind it rather than after a guess at how long apps take.
+///
+/// Only a read asked for after the chord counts. Clipboard managers read every
+/// new selection the moment it appears, which is before the chord, and taking
+/// one of those for the paste is how a restore beats the app to its own data.
+/// [`CLIPBOARD_RESTORE_DELAY`] stays as a floor for a manager slow enough to
+/// read after the chord anyway; it costs nothing, since it is still sooner
+/// than a hand can follow the text with Ctrl+V.
+#[cfg(target_os = "linux")]
+fn wait_for_the_paste(reads: &Receiver<Instant>, chord_sent: Instant, wait: Duration) -> Paste {
+    let deadline = chord_sent + wait;
+    loop {
+        match reads.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(asked) if asked >= chord_sent => {
+                std::thread::sleep(
+                    (chord_sent + CLIPBOARD_RESTORE_DELAY)
+                        .saturating_duration_since(Instant::now()),
+                );
+                return Paste::Read;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => return Paste::Unread,
+            Err(RecvTimeoutError::Disconnected) => return Paste::Replaced,
+        }
     }
 }
 
@@ -226,12 +273,7 @@ impl Injector {
         let generation = CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let saved = take_put_aside().unwrap_or_else(snapshot_clipboard);
 
-        copy::copy(
-            Options::new(),
-            Source::Bytes(text.as_bytes().into()),
-            CopyMime::Text,
-        )
-        .context("staging text on the clipboard")?;
+        let reads = selection::stage(text).context("staging text on the clipboard")?;
 
         let terminal = detect_terminal_focus().unwrap_or(UNKNOWN_IS_NOT_A_TERMINAL);
         let chord = paste_keys(terminal);
@@ -241,6 +283,7 @@ impl Injector {
         // accepted them. Choose the portable path up front whenever its one
         // precondition is already satisfied.
         let mut modifiers_clear = hotkey::wait_for_modifiers_released(Duration::ZERO);
+        let mut chord_sent = Instant::now();
         match initial_paste_route(modifiers_clear) {
             InitialPasteRoute::Portable => self.paste(&chord)?,
             InitialPasteRoute::CompositorRescue if compositor_paste(&chord) => {
@@ -250,6 +293,7 @@ impl Injector {
             }
             InitialPasteRoute::CompositorRescue => {
                 modifiers_clear = wait_out_held_modifiers();
+                chord_sent = Instant::now();
                 self.paste(&chord)?;
             }
         }
@@ -268,9 +312,14 @@ impl Injector {
         if !saved.is_empty() && modifiers_clear {
             put_aside(generation, saved);
             std::thread::spawn(move || {
-                std::thread::sleep(CLIPBOARD_RESTORE_DELAY);
+                let paste = wait_for_the_paste(&reads, chord_sent, PASTE_READ_WAIT);
                 give_back(generation, |saved| {
-                    let _ = copy::copy_multi(Options::new(), saved);
+                    if paste == Paste::Replaced {
+                        return;
+                    }
+                    if let Err(err) = copy::copy_multi(Options::new(), saved) {
+                        eprintln!("clipboard: putting it back failed: {err}");
+                    }
                 });
             });
         }
@@ -712,9 +761,10 @@ fn read_format(mime: &str) -> Option<Vec<u8>> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        CopyMime, InitialPasteRoute, MimeSource, Source, give_back, initial_paste_route, put_aside,
-        read_formats, take_put_aside,
+        CLIPBOARD_RESTORE_DELAY, CopyMime, InitialPasteRoute, MimeSource, Paste, Source, give_back,
+        initial_paste_route, put_aside, read_formats, take_put_aside, wait_for_the_paste,
     };
+    use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
     fn kept(mimes: &[&str], read: fn(&str) -> Option<Vec<u8>>) -> (Vec<String>, Duration) {
@@ -771,6 +821,66 @@ mod tests {
         assert_eq!(restored, None, "the superseded restore must not fire");
         give_back(2, |saved| restored = Some(saved));
         assert_eq!(restored, Some(image()));
+    }
+
+    /// Copy an image, dictate, paste: a restore slower than the hand pastes the
+    /// transcript twice. Raised to 3s once for safety, and 500ms was still late
+    /// on every dictation.
+    #[test]
+    fn the_clipboard_is_back_before_a_hand_reaches_ctrl_v() {
+        let reaction = Duration::from_millis(200);
+        assert!(CLIPBOARD_RESTORE_DELAY < reaction);
+    }
+
+    /// A clipboard manager reads the transcript before the chord. Taken for the
+    /// paste, it put the user's clipboard back before the app had asked.
+    #[test]
+    fn a_read_before_the_chord_is_not_the_paste() {
+        let (reads, read) = channel();
+        let staged = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let chord_sent = Instant::now();
+        reads.send(staged).unwrap();
+        let paste = wait_for_the_paste(&read, chord_sent, Duration::from_millis(50));
+        assert_eq!(paste, Paste::Unread);
+    }
+
+    #[test]
+    fn the_clipboard_comes_back_after_the_paste_reads_it_and_not_before_the_floor() {
+        let (reads, read) = channel();
+        let chord_sent = Instant::now();
+        reads.send(chord_sent + Duration::from_millis(20)).unwrap();
+        let paste = wait_for_the_paste(&read, chord_sent, Duration::from_secs(5));
+        assert_eq!(paste, Paste::Read);
+        let elapsed = chord_sent.elapsed();
+        assert!(elapsed >= CLIPBOARD_RESTORE_DELAY, "back after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "back after {elapsed:?}");
+    }
+
+    /// An app busy when the key arrives asks late. A fixed delay restored the
+    /// old clipboard under it, and the app pasted that instead of the transcript.
+    #[test]
+    fn a_slow_app_is_waited_for() {
+        let (reads, read) = channel();
+        let chord_sent = Instant::now();
+        let late = Duration::from_millis(400);
+        std::thread::spawn(move || {
+            std::thread::sleep(late);
+            reads.send(Instant::now()).unwrap();
+        });
+        let paste = wait_for_the_paste(&read, chord_sent, Duration::from_secs(5));
+        assert_eq!(paste, Paste::Read);
+        assert!(chord_sent.elapsed() >= late);
+    }
+
+    /// The user copied something while the paste was pending. Restoring then
+    /// would put the old clipboard over their new copy.
+    #[test]
+    fn a_clipboard_taken_over_is_not_restored_over() {
+        let (reads, read) = channel::<Instant>();
+        drop(reads);
+        let paste = wait_for_the_paste(&read, Instant::now(), Duration::from_secs(5));
+        assert_eq!(paste, Paste::Replaced);
     }
 
     #[test]

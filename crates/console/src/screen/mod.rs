@@ -82,13 +82,14 @@ impl Console {
                 items,
                 Space::new().height(Fill),
                 // A debug build says so, and says when it was made. See
-                // `update::dev_note`.
-                container(column![
-                    text(update::running()).size(MICRO).color(FAINT),
-                    text(update::dev_note().unwrap_or_default())
-                        .size(MICRO)
-                        .color(FAINT),
-                ])
+                // `update::dev_note`. Fixed at compile time, so no space is
+                // reserved for it: an empty line lifted the version off the
+                // bottom of a release build's rail.
+                container(
+                    column![text(update::running()).size(MICRO).color(FAINT)].extend(
+                        update::dev_note().map(|note| text(note).size(MICRO).color(FAINT).into())
+                    )
+                )
                 .padding([0, 9]),
             ]
             .spacing(0),

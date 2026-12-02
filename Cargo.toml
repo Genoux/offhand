@@ -10,7 +10,7 @@ exclude = ["crates/console"]
 
 [package]
 name = "offhand"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 
@@ -33,6 +33,7 @@ parakeet-rs = "0.3.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wl-clipboard-rs = "0.9.3"
