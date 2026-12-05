@@ -113,7 +113,7 @@ OpenRouter request. `offhand install` fetches the speech model.
 
 - The daemon and the console are separate workspace roots that ship as one
   tarball, so `scripts/check` runs every cargo step once per root and
-  `.toolkit/version-files` lists `crates/console/Cargo.toml`; `.toolkit/version`
+  `scripts/version-files` lists `crates/console/Cargo.toml`; `scripts/version`
   fails when the two versions disagree. `release.yml` calls it.
 - `scripts/check` needs `desktop-file-utils` locally (`desktop-file-validate`);
   CI installs it before running the script.
@@ -130,8 +130,8 @@ OpenRouter request. `offhand install` fetches the speech model.
   macOS icon (`packaging/macos/offhand.png`, from
   `branding/offhand/offhand-icon-macos.svg`) is the same drawing on Apple's
   824/1024 grid; rendered on Linux and not yet looked at on a Mac.
-- Known exception (R3.4): five commits in history (`f9ceca2`, `2a36e94`,
-  `a71a97e`, `0bc954d`, `ce2b609`) carry attribution lines, so `jb check`
-  reports them. They are not rewritten (R3.7) without the owner asking.
 
-Every agent follows the shared rules in `.toolkit/RULES.md` (managed by jb-toolkit); deliberate exceptions are in `.jb-exceptions`.
+## Exceptions to the global standards
+
+- No agent attribution: five commits from 2026-09-07 on published main (`f9ceca2`, `2a36e94`, `a71a97e`, `0bc954d`, `ce2b609`) carry attribution trailers. They stay: removing them means rewriting main, which is the owner's call.
+- Apps update themselves: the in-app updater predates that standard. It reads the GitHub releases API, offers pre-releases on the experimental channel, and verifies a sha256 file rather than a signature; the owner chose on 2026-11-19 to stay unsigned so a release never needs a signing key, and a lost key cannot strand installed copies
