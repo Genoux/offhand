@@ -55,12 +55,12 @@ jobs:
 
       # The daemon and the console are separate workspace roots that ship as
       # one tarball, so a release where they disagree is a release that reports
-      # a version nobody built. .toolkit/version fails when any manifest listed
-      # in .toolkit/version-files (the console) disagrees with Cargo.toml.
+      # a version nobody built. scripts/version fails when any manifest listed
+      # in scripts/version-files (the console) disagrees with Cargo.toml.
       - name: Version matches the tag
         run: |
           expected="${GITHUB_REF_NAME#v}"
-          found=$(.toolkit/version)
+          found=$(scripts/version)
           if [ "$found" != "$expected" ]; then
             echo "manifest says $found, tag says $expected" >&2
             exit 1
