@@ -32,6 +32,7 @@ fn file_overrides_every_key() {
             push_to_talk: false,
             duck: 20,
             cleanup: Cleanup::Light,
+            experimental_features: true,
             chord: Default::default(),
             gpu: None,
             sound: true,
@@ -224,6 +225,7 @@ fn flags_win_over_the_file() {
         push_to_talk: true,
         duck: 50,
         cleanup: Cleanup::Light,
+        experimental_features: true,
         chord: Default::default(),
         gpu: None,
         sound: true,
@@ -262,6 +264,7 @@ fn absent_flags_leave_the_file_alone() {
         push_to_talk: false,
         duck: 20,
         cleanup: Cleanup::None,
+        experimental_features: true,
         chord: Default::default(),
         gpu: None,
         sound: true,
@@ -386,6 +389,12 @@ fn a_blank_openrouter_key_is_no_key() {
 fn experimental_key_does_not_prevent_local_rollback() {
     let config = Config::parse("openrouter_key = sk-or-test\ncleanup = light\n").unwrap();
     assert_eq!(config.cleanup, offhand::refine::Cleanup::Light);
+}
+
+#[test]
+fn experimental_features_can_be_disabled() {
+    let config = Config::parse("experimental_features = false\n").unwrap();
+    assert!(!config.experimental_features);
 }
 
 #[test]

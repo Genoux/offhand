@@ -50,7 +50,11 @@ pub enum Status {
 }
 
 pub fn running() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    if crate::EXPERIMENTAL_BUILD {
+        option_env!("OFFHAND_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    } else {
+        env!("CARGO_PKG_VERSION")
+    }
 }
 
 /// How a build that is not a release says which build it is.

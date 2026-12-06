@@ -16,6 +16,7 @@ pub struct Config {
     /// default: every speaker wants their fillers gone, not every speaker wants
     /// their sentences rewritten.
     pub cleanup: super::refine::Cleanup,
+    pub experimental_features: bool,
     /// Key combination that starts a dictation, held or tapped depending on
     /// `push_to_talk`.
     pub chord: super::hotkey::Chord,
@@ -67,6 +68,7 @@ impl Default for Config {
             push_to_talk: true,
             duck: 50,
             cleanup: super::refine::Cleanup::default(),
+            experimental_features: super::EXPERIMENTAL_BUILD,
             chord: super::hotkey::Chord::default(),
             gpu: None,
             sound: true,
@@ -172,6 +174,9 @@ impl Config {
                 config.cleanup = super::refine::Cleanup::parse(value).ok_or_else(|| {
                     anyhow::anyhow!("{at}: cleanup wants none or light, found {value:?}")
                 })?
+            }
+            "experimental_features" => {
+                config.experimental_features = super::EXPERIMENTAL_BUILD && boolean(at, key, value)?
             }
             // Accepted so an existing config keeps working across the rename.
             // `refine = false` was the only way to turn polish off before

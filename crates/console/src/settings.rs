@@ -121,6 +121,7 @@ impl Cleanup {
 pub struct Settings {
     pub push_to_talk: bool,
     pub cleanup: Cleanup,
+    pub experimental_features: bool,
     /// Play the island's arrive and leave chimes.
     pub sound: bool,
     /// Show Offhand's independent controller in the desktop's system tray.
@@ -165,6 +166,7 @@ impl Default for Settings {
         Self {
             push_to_talk: true,
             cleanup: Cleanup::default(),
+            experimental_features: crate::EXPERIMENTAL_BUILD,
             sound: true,
             show_tray: true,
             duck: 50,
@@ -195,6 +197,9 @@ impl Settings {
                     if let Some(level) = Cleanup::parse(&value) {
                         settings.cleanup = level;
                     }
+                }
+                "experimental_features" => {
+                    settings.experimental_features = super::EXPERIMENTAL_BUILD && value == "true"
                 }
                 // The key this replaced. Still read so a config written before
                 // levels existed opens on the level it meant.
@@ -241,9 +246,13 @@ impl Settings {
     /// A `None` value means the key must not appear at all: the daemon reads an
     /// absent `gpu` as "choose for me", and there is no number that says that.
     fn render(&self, existing: &str) -> String {
-        let wanted: [(&str, Option<String>); 10] = [
+        let wanted: [(&str, Option<String>); 11] = [
             ("push_to_talk", Some(self.push_to_talk.to_string())),
             ("cleanup", Some(self.cleanup.as_str().to_string())),
+            (
+                "experimental_features",
+                Some(self.experimental_features.to_string()),
+            ),
             // Deleted rather than left alone. The daemon still understands
             // `refine`, and applies keys in file order - so a stale `refine`
             // line sitting below `cleanup` would silently undo the level the
@@ -378,6 +387,7 @@ mod tests {
         let settings = Settings {
             push_to_talk: false,
             cleanup: Cleanup::None,
+            experimental_features: crate::EXPERIMENTAL_BUILD,
             sound: false,
             show_tray: false,
             duck: 0,

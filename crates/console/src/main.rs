@@ -48,6 +48,8 @@ use crate::theme::{
 };
 use iced::{Color, Subscription, Task, Theme};
 
+const EXPERIMENTAL_BUILD: bool = option_env!("OFFHAND_EXPERIMENTAL_BUILD").is_some();
+
 fn main() -> iced::Result {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("offhand-console {}", update::running());
@@ -298,6 +300,7 @@ enum Message {
     Select(Section),
     BannersAllocated(Vec<Result<iced::advanced::image::Allocation, iced::advanced::image::Error>>),
     PushToTalk(bool),
+    ExperimentalFeatures(bool),
     SettingsSaved(Result<(), String>),
     CloseRequested(iced::window::Id),
     /// A cleanup card on the Style screen. Picking a level is the whole of that
@@ -623,6 +626,7 @@ impl Console {
             "push_to_talk" => self.settings.push_to_talk,
             "sound" => self.settings.sound,
             "show_tray" => self.settings.show_tray,
+            "experimental_features" => self.settings.experimental_features,
             "autostart" => self.autostart.unwrap_or(false),
             _ => return 1.0,
         };

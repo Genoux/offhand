@@ -798,7 +798,11 @@ fn handle(
         let config = live.lock().expect("config");
         (
             config.record_debug,
-            config.cleanup,
+            if config.experimental_features {
+                config.cleanup
+            } else {
+                refine::Cleanup::None
+            },
             refine::Refiner::new(config.openrouter_key.clone().unwrap_or_default()),
         )
     };

@@ -21,3 +21,9 @@ pub mod tray;
 pub mod wav;
 #[cfg(target_os = "linux")]
 pub mod wayland_vk;
+
+pub const EXPERIMENTAL_BUILD: bool = option_env!("OFFHAND_EXPERIMENTAL_BUILD").is_some();
+pub const BUILD_VERSION: &str = match option_env!("OFFHAND_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};

@@ -169,6 +169,15 @@ impl Console {
                 self.settings.push_to_talk = on;
                 return self.persist();
             }
+            Message::ExperimentalFeatures(on) => {
+                self.animate_toggle(
+                    "experimental_features",
+                    self.settings.experimental_features,
+                    on,
+                );
+                self.settings.experimental_features = on;
+                return self.persist();
+            }
             Message::SetCleanup(level) => {
                 self.settings.cleanup = level;
                 let now = std::time::Instant::now();

@@ -80,7 +80,7 @@ fn run() -> Result<()> {
         .iter()
         .any(|arg| arg == "version" || arg == "--version" || arg == "-V")
     {
-        println!("offhand {}", env!("CARGO_PKG_VERSION"));
+        println!("offhand {}", offhand::BUILD_VERSION);
         return Ok(());
     }
 

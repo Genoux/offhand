@@ -41,6 +41,9 @@
 #
 # cleanup = light
 
+# Enable the experimental prompt styling available in experimental builds.
+# experimental_features = true
+
 # The old spelling of the key above, still read so a config written before the
 # levels existed keeps working: true means light, false means none. Do not set
 # both - keys apply in file order, so a `refine` line below `cleanup` overrides

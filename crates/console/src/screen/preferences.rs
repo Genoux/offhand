@@ -82,6 +82,17 @@ impl Console {
             "",
             toggle(self.settings.sound, self.travel("sound"), Message::Sound),
         ));
+        if EXPERIMENTAL_BUILD {
+            rows.push(setting(
+                "Experimental prompt styling",
+                "Apply the experimental cleanup prompt to new dictations.",
+                toggle(
+                    self.settings.experimental_features,
+                    self.travel("experimental_features"),
+                    Message::ExperimentalFeatures,
+                ),
+            ));
+        }
         rows
     }
 
