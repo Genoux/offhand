@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "offhand"
-version = "0.8.1"
+version = "8.2.0-experimental"
 dependencies = [
  "anyhow",
  "block2",

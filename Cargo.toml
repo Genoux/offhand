@@ -10,7 +10,7 @@ exclude = ["crates/console"]
 
 [package]
 name = "offhand"
-version = "0.8.1"
+version = "8.2.0-experimental"
 edition = "2024"
 license = "MIT"
 
