@@ -200,9 +200,13 @@ impl Section {
     }
 
     fn from_label(name: &str) -> Option<Self> {
-        Section::ALL
-            .into_iter()
-            .find(|section| section.label().eq_ignore_ascii_case(name.trim()))
+        Section::ALL.into_iter().find(|section| {
+            section.available() && section.label().eq_ignore_ascii_case(name.trim())
+        })
+    }
+
+    fn available(self) -> bool {
+        !matches!(self, Section::Style) || EXPERIMENTAL_BUILD
     }
 
     /// Whether this screen still means something when Offhand cannot run.
@@ -1055,8 +1059,8 @@ mod tests {
         for section in Section::ALL {
             assert_eq!(
                 Section::from_label(section.label()),
-                Some(section),
-                "{} cannot be reached by name",
+                section.available().then_some(section),
+                "{} has the wrong availability",
                 section.label()
             );
         }

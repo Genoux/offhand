@@ -71,6 +71,9 @@ impl Console {
         let mut items = column![title, Space::new().height(14)].spacing(2);
 
         for section in Section::ALL {
+            if !section.available() {
+                continue;
+            }
             let selected = section == self.section;
             let warmth = self.nav_motion[section as usize].value(self.now);
             let enabled = !self.incomplete() || section.works_without_models();
@@ -107,7 +110,9 @@ impl Console {
         // one directly and a section can be disabled while it is already open -
         // stopping setup from Style would leave it on screen with a nav that
         // says it is unavailable. Overview is where the way out is.
-        let section = if self.incomplete() && !self.section.works_without_models() {
+        let section = if !self.section.available()
+            || (self.incomplete() && !self.section.works_without_models())
+        {
             Section::Overview
         } else {
             self.section
