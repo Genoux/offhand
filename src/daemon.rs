@@ -921,6 +921,7 @@ fn handle(
         paste_ms: injected.as_millis(),
         at: history::now(),
         outcome,
+        level: cleanup,
     });
 
     if final_text == text {
