@@ -121,14 +121,19 @@ fn run() -> Result<()> {
         // than wait for someone to go looking in About.
         Some("check") => {
             let damaged = install::damaged();
+            let keyboard_granted = install::keyboard_granted();
             if args.iter().any(|a| a == "--porcelain") {
-                install::report_damage(&damaged);
-            } else if damaged.is_empty() {
+                install::report_damage(&damaged, keyboard_granted);
+                return Ok(());
+            }
+            if damaged.is_empty() {
                 println!("install is whole");
-            } else {
-                for asset in &damaged {
-                    println!("missing or damaged: {}", asset.dest);
-                }
+            }
+            for asset in &damaged {
+                println!("missing or damaged: {}", asset.dest);
+            }
+            if !keyboard_granted {
+                println!("keyboard is out of reach: open Offhand and choose Allow");
             }
             return Ok(());
         }

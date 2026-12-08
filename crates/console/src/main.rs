@@ -351,16 +351,18 @@ enum Message {
     HoverEntry(Option<usize>),
     /// Put one transcript on the clipboard.
     Copy(usize),
-    /// Start, or restart after a failure, the setup/repair screen - or, if the
-    /// only problem is a missing key, take the user to Settings instead.
+    /// The Overview banner's action: the setup/repair screen for a model
+    /// fault, the keyboard grant when access is missing, Settings otherwise.
     BeginSetup,
+    /// The udev rule went in and the daemon restarted, or why not.
+    KeyboardGranted(Result<(), String>),
     /// One line from `offhand install --porcelain`.
     SetupEvent(setup::Event),
     /// Automatic startup, or a retry from setup, finished.
     SetupStarted(Result<(), String>),
     /// Whether the installed speech model is whole, asked of the daemon
     /// binary at launch and again whenever setup ends.
-    InstallChecked(Option<usize>),
+    InstallChecked(Option<system::Health>),
     CheckUpdate,
     UpdateChecked(update::Status),
     InstallUpdate,
@@ -434,11 +436,14 @@ struct Console {
     /// True while the release tarball is downloading and installing.
     updating: bool,
     restart_pending: bool,
-    /// How many installed files are missing or the wrong length, asked of the
-    /// daemon binary at launch and again whenever setup ends. `None` when
+    /// True while the keyboard grant's password prompt is up.
+    granting_keyboard: bool,
+    /// Which installed files are missing or the wrong length, and whether the
+    /// keyboard is in reach, asked of the daemon binary at launch and again
+    /// whenever setup ends. `None` when
     /// nothing could answer - `offhand` not on PATH, or it did not reply inside
     /// the launch budget.
-    damage: Option<usize>,
+    health: Option<system::Health>,
     /// The one model download that can be in flight: first run's, or a repair
     /// started from Overview's banner.
     download: Option<setup::State>,
@@ -502,8 +507,8 @@ impl Console {
         // Asked once here rather than twice: a directory check alone called a
         // truncated file healthy, which left the fault to a banner the user
         // could dismiss on an Offhand that could not transcribe.
-        let damage = system::startup_damage();
-        let first_run = model_is_broken(damage) || settings.openrouter_key.is_none();
+        let health = system::startup_health();
+        let first_run = model_is_broken(health) || settings.openrouter_key.is_none();
         let cleanup_selection = settings::Cleanup::ALL.map(|level| {
             motion::Transition::new(if settings.cleanup == level { 1.0 } else { 0.0 })
         });
@@ -540,7 +545,8 @@ impl Console {
                 update: update::Status::Checking,
                 updating: false,
                 restart_pending: false,
-                damage,
+                granting_keyboard: false,
+                health,
                 download: None,
                 showing_setup: first_run,
                 fading: None,
@@ -764,7 +770,7 @@ impl Console {
             if let Some(state) = self.download.as_mut() {
                 state.daemon_started = true;
             }
-            self.damage = system::startup_damage();
+            self.health = system::startup_health();
             self.fading = Some(-setup::HOLD);
             return Task::none();
         }
@@ -781,7 +787,7 @@ impl Console {
         Task::batch([
             self.refresh_peripherals(),
             self.refresh_history(),
-            Task::perform(async { system::damage() }, Message::InstallChecked),
+            Task::perform(async { system::health() }, Message::InstallChecked),
             Task::perform(
                 async { Ok(system::autostart_enabled()) },
                 Message::AutostartFinished,
@@ -800,12 +806,12 @@ impl Console {
     /// run, but the recogniser still can, so it stops at a banner rather than
     /// blocking the whole window.
     fn incomplete(&self) -> bool {
-        self.install_problem().is_some()
+        self.install_problem().is_some_and(InstallProblem::blocks)
     }
 
     fn install_problem(&self) -> Option<InstallProblem> {
         let model_installed = offhand_paths::speech_model_dir().is_dir();
-        if model_is_broken(self.damage) {
+        if model_is_broken(self.health) {
             return Some(if model_installed {
                 InstallProblem::ModelDamaged
             } else {
@@ -819,7 +825,9 @@ impl Console {
         // start/stop control. What the key gates is refining, which is said in
         // the places that actually need it: the Style cards, the vocabulary
         // header, and the key row itself.
-        None
+        self.health
+            .is_some_and(|health| !health.keyboard_granted)
+            .then_some(InstallProblem::KeyboardDenied)
     }
 }
 
@@ -886,9 +894,9 @@ fn update_state(status: &update::Status) -> (Color, String) {
 ///
 /// `None` is no verdict from the daemon binary - a wedged or older `offhand` - so
 /// the window falls back to the one thing it can see for itself.
-fn model_is_broken(damage: Option<usize>) -> bool {
-    match damage {
-        Some(count) => count > 0,
+fn model_is_broken(health: Option<system::Health>) -> bool {
+    match health {
+        Some(health) => health.damaged > 0,
         None => setup::needed(),
     }
 }
@@ -900,6 +908,8 @@ enum InstallProblem {
     ModelMissing,
     /// Installed, then a file went missing or came back the wrong length.
     ModelDamaged,
+    /// The daemon cannot type or read a keyboard, so the shortcut does nothing.
+    KeyboardDenied,
 }
 
 impl InstallProblem {
@@ -908,7 +918,15 @@ impl InstallProblem {
         match self {
             Self::ModelMissing => ("Setup isn't finished.", "Finish setup", ACCENT),
             Self::ModelDamaged => ("A speech model file is missing or damaged.", "Repair", WARN),
+            Self::KeyboardDenied => ("Offhand can't read your keyboard yet.", "Allow", WARN),
         }
+    }
+
+    /// Whether the rest of the window has to wait for this. A model fault
+    /// does: nothing can be transcribed. Keyboard access does not, because a
+    /// compositor bind still dictates and History has nothing to do with it.
+    fn blocks(self) -> bool {
+        !matches!(self, Self::KeyboardDenied)
     }
 }
 
@@ -1146,7 +1164,25 @@ mod install_banner {
     /// directory came back the wrong length, so the directory check said fine.
     #[test]
     fn a_wrong_length_file_counts_as_broken() {
-        assert!(model_is_broken(Some(1)));
-        assert!(!model_is_broken(Some(0)));
+        let health = |damaged| {
+            Some(system::Health {
+                damaged,
+                keyboard_granted: true,
+            })
+        };
+        assert!(model_is_broken(health(1)));
+        assert!(!model_is_broken(health(0)));
+    }
+
+    /// Keyboard access is a banner, not a gate: History, Vocabulary and Style
+    /// still work, and a compositor bind still dictates.
+    #[test]
+    fn missing_keyboard_access_offers_allow_without_blocking_the_window() {
+        let (_, offer, tone) = InstallProblem::KeyboardDenied.banner();
+        assert_eq!(offer, "Allow");
+        assert_eq!(tone, WARN);
+        assert!(!InstallProblem::KeyboardDenied.blocks());
+        assert!(InstallProblem::ModelMissing.blocks());
+        assert!(InstallProblem::ModelDamaged.blocks());
     }
 }

@@ -223,9 +223,22 @@ impl Console {
             // missing or damaged speech model needs the actual download, so
             // that is the only case that opens the setup screen.
             Message::BeginSetup => {
-                if self.install_problem().is_none() {
-                    self.section = Section::Settings;
-                    return Task::none();
+                match self.install_problem() {
+                    None => {
+                        self.section = Section::Settings;
+                        return Task::none();
+                    }
+                    Some(InstallProblem::KeyboardDenied) => {
+                        if self.granting_keyboard {
+                            return Task::none();
+                        }
+                        self.granting_keyboard = true;
+                        return Task::perform(
+                            async { system::grant_keyboard() },
+                            Message::KeyboardGranted,
+                        );
+                    }
+                    Some(_) => {}
                 }
                 // Already on setup (a failed fetch, Try again): the veil is
                 // up, so skip the intro and start fetching.
@@ -253,7 +266,7 @@ impl Console {
                 // just changed.
                 if over && !self.showing_setup {
                     self.download = None;
-                    self.damage = system::startup_damage();
+                    self.health = system::startup_health();
                 }
 
                 return self.setup_usable();
@@ -279,7 +292,7 @@ impl Console {
                     // spent the whole dissolve showing the "setup isn't
                     // finished" banner for the setup that had just finished,
                     // then dropped it as the veil landed.
-                    self.damage = system::startup_damage();
+                    self.health = system::startup_health();
                     // Setup's whole job is done, so it dissolves rather than
                     // waiting to be dismissed - after the beat its closing line
                     // needs to be read. Negative, so the screen stands still
@@ -287,7 +300,12 @@ impl Console {
                     self.fading = Some(-setup::HOLD);
                 }
             }
-            Message::InstallChecked(damage) => self.damage = damage,
+            Message::InstallChecked(health) => self.health = health,
+            Message::KeyboardGranted(result) => {
+                self.granting_keyboard = false;
+                self.service_error = result.err();
+                return Task::perform(async { system::health() }, Message::InstallChecked);
+            }
             Message::TypingKey(value) => {
                 self.typing_key = value;
                 self.key_error = None;

@@ -178,23 +178,19 @@ if "$models"; then
   "$bin_dir/offhand-$channel" install
 fi
 
-# The question is whether this user can open /dev/uinput, not whether our rule
-# file exists. Many setups already grant it - a logind uaccess ACL, an existing
-# input-group membership, or a rule some other tool installed. Checking for the
-# file demanded three sudo commands from people who needed none of them.
-rule=/etc/udev/rules.d/99-offhand-uinput.rules
-if [ ! -w /dev/uinput ]; then
-  say "One step left, and it needs root"
+# The question is whether this user can already type and read a keyboard, not
+# whether our rule file exists: many setups grant both some other way, and
+# checking for the file demanded sudo from people who needed none of it.
+if "$bin_dir/offhand-$channel" check --porcelain | grep -qx 'keyboard denied'; then
+  say "One step left, and it needs your password"
   cat <<EOF
-Offhand types by opening /dev/uinput, which is not writable by your user by
-default. Install the rule and reload it:
+Offhand needs to type and to read your keyboard. Open Offhand and choose
+Allow, or run:
 
-  echo 'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' \\
-    | sudo tee $rule
+  sudo install -Dm644 "$repo/packaging/70-offhand.rules" /etc/udev/rules.d/70-offhand.rules
   sudo udevadm control --reload-rules && sudo udevadm trigger
-  sudo usermod -aG input "$USER"
 
-Then log out and back in so the group takes effect.
+No logout needed.
 EOF
 fi
 

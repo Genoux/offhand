@@ -121,11 +121,11 @@ pub fn run(
     let mut watching = watch_keys;
     if watch_keys && let Err(err) = hotkey::spawn(events.clone(), std::sync::Arc::clone(&chord)) {
         // The chord is the only way most people ever start a dictation, so
-        // losing it looks exactly like Offhand not running at all. Name the usual
-        // cause: reading /dev/input needs membership of the input group.
+        // losing it looks exactly like Offhand not running at all. The console
+        // sees the same fault and offers to fix it in one click.
         notify::failure(
             "Offhand can't watch your keyboard",
-            "Add yourself to the input group and log back in.",
+            "Open Offhand and choose Allow.",
         );
         eprintln!("chord watcher disabled: {err}");
         watching = false;
