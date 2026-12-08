@@ -12,14 +12,9 @@ _retire_flow() {
 post_install() {
 	_retire_flow
 	udevadm control --reload-rules
-	udevadm trigger
+	udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc
 	cat <<-'EOF'
-	Offhand types by opening /dev/uinput. If your user isn't already in the
-	'input' group (or otherwise granted a uinput ACL), run:
-
-	  sudo usermod -aG input "$USER"
-
-	then log out and back in. Start the daemon with:
+	Start the daemon with:
 
 	  systemctl --user enable --now offhand.service
 	EOF

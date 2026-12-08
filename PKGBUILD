@@ -51,10 +51,6 @@ package() {
 		"$pkgdir/usr/lib/systemd/user/offhand.service" \
 		"$pkgdir/usr/lib/systemd/user/offhand-tray.service"
 
-	# Offhand opens /dev/uinput to type. Shipped as a udev rule rather than the
-	# printed sudo instructions the user-level installer gives, since a
-	# pacman package can own a file under /etc that $HOME cannot reach.
-	install -Dm644 /dev/stdin "$pkgdir/usr/lib/udev/rules.d/99-offhand-uinput.rules" <<-'EOF'
-	KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
-	EOF
+	install -Dm644 "$srcdir/$srcname/packaging/70-offhand.rules" \
+		"$pkgdir/usr/lib/udev/rules.d/70-offhand.rules"
 }

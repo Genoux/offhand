@@ -1,0 +1,6 @@
+# Offhand types through /dev/uinput and watches its shortcut on the keyboards'
+# event nodes. uaccess has logind grant both to whoever is logged in at the
+# seat, live, with no group to join and no logout. It must sort before
+# systemd's 73-seat-late.rules, which is where the tag is applied.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"

@@ -53,8 +53,8 @@ Remove those too with:
 
   rm -rf "$config" "$data/offhand"
 
-The udev rule and your 'input' group membership were installed with sudo and
-are left alone - other tools may rely on both:
+The udev rule was installed with your password and is left alone. Remove it
+with:
 
-  sudo rm /etc/udev/rules.d/99-offhand-uinput.rules
+  sudo rm -f /etc/udev/rules.d/70-offhand.rules /etc/udev/rules.d/99-offhand-uinput.rules
 EOF

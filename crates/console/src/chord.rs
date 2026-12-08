@@ -523,7 +523,7 @@ B: SW=140
     /// `/dev/input`.
     #[test]
     #[cfg(target_os = "linux")]
-    #[ignore = "needs /dev/uinput and membership of the input group"]
+    #[ignore = "needs /dev/uinput and a readable keyboard"]
     fn a_synthetic_chord_is_captured() {
         use evdev::uinput::VirtualDevice;
         use evdev::{AttributeSet, KeyEvent};

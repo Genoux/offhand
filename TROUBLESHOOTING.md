@@ -30,7 +30,7 @@ instead of a tensor dump.
 | Cause | Check | Fix |
 |---|---|---|
 | Daemon isn't running | `systemctl --user status offhand.service` | `systemctl --user start offhand.service` |
-| Not in the `input` group | `offhand logs` says *chord watcher disabled* | `sudo usermod -aG input $USER`, then log out and back in |
+| Keyboard not readable | `offhand logs` says *chord watcher disabled* | Open Offhand and choose **Allow** on Overview, or install `packaging/70-offhand.rules` into `/etc/udev/rules.d/` - no logout needed |
 | Another app owns the chord | Your compositor's binds | Change `hotkey` in `config.toml` |
 | Held under half a second | `offhand logs` says *too short to be a deliberate hold* | Hold longer — the 500 ms floor is what stops a frustrated double-tap injecting a stray "Yeah." |
 | Another key was pressed during the hold | *another key turned the hold into a shortcut* | Expected. Offhand assumes you meant the shortcut. |

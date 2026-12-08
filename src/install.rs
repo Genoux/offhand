@@ -12,9 +12,10 @@
 //! [`to_console`] writes and the console's own parser expects.
 
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Asset {
@@ -191,6 +192,26 @@ pub fn to_console(event: Event) {
     let _ = std::io::stdout().flush();
 }
 
+/// The terminal's view: a line per file, with the running figure rewritten in
+/// place while one downloads.
+pub fn to_terminal(event: Event) {
+    match event {
+        Event::Verifying { asset } => eprint!("\r  checking {}\x1b[K", asset.dest),
+        Event::Fetching { asset } => {
+            eprintln!("\r  fetching {} ({})\x1b[K", asset.dest, size(asset.bytes));
+        }
+        Event::Progress { done } if done < planned_bytes() => {
+            eprint!("\r  {} of {}\x1b[K", size(done), size(planned_bytes()));
+        }
+        Event::Installed { asset } => eprintln!("\r  {} done\x1b[K", asset.dest),
+        _ => {}
+    }
+    let _ = std::io::stderr().flush();
+}
+
+/// How often a download in flight reports the part file's length.
+const POLL: Duration = Duration::from_millis(250);
+
 /// `base` is how many bytes the whole install had already finished before
 /// this asset started, so `Progress` reports against the total rather than
 /// restarting from zero on every file.
@@ -198,7 +219,6 @@ fn fetch(asset: &Asset, root: &Path, base: u64, report: &mut dyn FnMut(Event)) -
     let path = root.join(asset.dest);
     report(Event::Verifying { asset });
     if is_installed(&path, asset) {
-        eprintln!("  {} - already installed", asset.dest);
         report(Event::Installed { asset });
         report(Event::Progress {
             done: base + asset.bytes,
@@ -213,19 +233,41 @@ fn fetch(asset: &Asset, root: &Path, base: u64, report: &mut dyn FnMut(Event)) -
 
     // `-C -` resumes from whatever a previous interrupted run left in the part
     // file, so a killed `offhand install` can pick up where it stopped rather than
-    // refetching 2.4GB from zero. curl draws its own progress bar here - there
-    // is no second renderer to keep in step with any more.
+    // refetching 2.4GB from zero.
+    //
+    // `--silent` is load-bearing: the console pipes this process's stderr and
+    // reads it only after exit, so curl's meter filled the 64KB pipe after ~9
+    // minutes of download and curl blocked writing it, freezing the install for
+    // good with no error. The speed floor turns a dead connection into a
+    // failure the console can offer to retry, instead of a ring that never moves.
     let part = path.with_extension("part");
-    eprintln!("  fetching {} ({})", asset.dest, size(asset.bytes));
     report(Event::Fetching { asset });
-    let status = Command::new("curl")
-        .args(["-fL", "--show-error", "-C", "-", "-o"])
+    let mut curl = Command::new("curl")
+        .args(["-fL", "--silent", "--show-error", "-C", "-"])
+        .args(["--speed-limit", "1024", "--speed-time", "60", "-o"])
         .arg(&part)
         .arg(asset.url())
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running curl - is it installed?")?;
+    let status = loop {
+        if let Some(status) = curl.try_wait().context("waiting for curl")? {
+            break status;
+        }
+        let so_far = std::fs::metadata(&part).map_or(0, |meta| meta.len());
+        report(Event::Progress {
+            done: base + so_far,
+        });
+        std::thread::sleep(POLL);
+    };
     if !status.success() {
-        bail!("downloading {} failed", asset.dest);
+        let mut reason = String::new();
+        if let Some(mut stderr) = curl.stderr.take() {
+            let _ = stderr.read_to_string(&mut reason);
+        }
+        bail!("Downloading {} failed: {}", asset.dest, reason.trim());
     }
 
     // Verified before the rename, so a truncated or tampered file never lands
@@ -248,7 +290,6 @@ fn fetch(asset: &Asset, root: &Path, base: u64, report: &mut dyn FnMut(Event)) -
     }
 
     std::fs::rename(&part, &path).with_context(|| format!("moving {} into place", asset.dest))?;
-    eprintln!("  {} done", asset.dest);
     report(Event::Installed { asset });
     report(Event::Progress {
         done: base + asset.bytes,
@@ -263,10 +304,6 @@ fn fetch_all_reported(assets: &[Asset], root: &Path, report: &mut dyn FnMut(Even
         base += asset.bytes;
     }
     Ok(())
-}
-
-pub fn fetch_all(assets: &[Asset], root: &Path) -> Result<()> {
-    fetch_all_reported(assets, root, &mut |_| {})
 }
 
 fn size(bytes: u64) -> String {
@@ -346,10 +383,8 @@ pub fn run_reported(report: &mut dyn FnMut(Event)) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    let root = models_root();
-    eprintln!("installing into {}", root.display());
-    fetch_all(SPEECH, &root)?;
-    seed_templates(&mut |_| {})?;
+    eprintln!("installing into {}", models_root().display());
+    run_reported(&mut to_terminal)?;
     eprintln!(
         "\ndone. add an OpenRouter key in the console's Settings for the cleanup model, then `offhand daemon`."
     );
@@ -379,11 +414,53 @@ pub fn damaged_in(root: &Path) -> Vec<&'static Asset> {
         .collect()
 }
 
-/// What the console reads at launch: one line per file that is not right,
-/// then a verdict it can act on without counting.
-pub fn report_damage(damaged: &[&Asset]) {
+/// Whether this user can type through `/dev/uinput` and read at least one
+/// keyboard, which is everything the daemon needs from `/dev`.
+///
+/// Asked with `access(2)` and the udev database rather than by opening the
+/// nodes: closing an evdev node costs an RCU grace period, and this runs every
+/// time the console opens.
+#[cfg(target_os = "linux")]
+pub fn keyboard_granted() -> bool {
+    fn permitted(path: &Path, mode: libc::c_int) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(path.as_ptr(), mode) == 0 }
+    }
+    let is_keyboard = |node: &Path| {
+        std::fs::read_to_string(node.join("dev")).is_ok_and(|number| {
+            std::fs::read_to_string(format!("/run/udev/data/c{}", number.trim()))
+                .is_ok_and(|properties| properties.contains("E:ID_INPUT_KEYBOARD=1"))
+        })
+    };
+    let keyboard_readable = std::fs::read_dir("/sys/class/input").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with("event")
+                && is_keyboard(&entry.path())
+                && permitted(&Path::new("/dev/input").join(&name), libc::R_OK)
+        })
+    });
+    permitted(Path::new("/dev/uinput"), libc::W_OK) && keyboard_readable
+}
+
+/// A Mac grants Input Monitoring and Accessibility through its own prompts.
+#[cfg(not(target_os = "linux"))]
+pub fn keyboard_granted() -> bool {
+    true
+}
+
+/// What the console reads at launch: one line per file that is not right, a
+/// line if the keyboard is out of reach, then a verdict it can act on without
+/// counting.
+pub fn report_damage(damaged: &[&Asset], keyboard_granted: bool) {
     for asset in damaged {
         println!("damaged {}", asset.dest);
+    }
+    if !keyboard_granted {
+        println!("keyboard denied");
     }
     println!(
         "{}",

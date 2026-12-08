@@ -582,7 +582,7 @@ pub fn spawn(events: Sender<Event>, chord: std::sync::Arc<std::sync::Mutex<Chord
     let devices = keyboards();
     if devices.is_empty() {
         return Err(anyhow!(
-            "no readable keyboard found - is this user in the 'input' group?"
+            "no readable keyboard found - open Offhand and choose Allow"
         ));
     }
     eprintln!("push-to-talk: {}", chord.lock().expect("chord"));

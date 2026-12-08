@@ -93,21 +93,31 @@ pub fn startup_autostart_enabled() -> Option<bool> {
 ///
 /// Costs about three milliseconds, which is what makes it something the
 /// window can do every time it opens. The hashing pass is Repair's job.
-pub fn damage() -> Option<usize> {
-    damage_for(BUDGET)
+pub fn health() -> Option<Health> {
+    health_for(BUDGET)
 }
 
 /// Installation health shapes the Overview layout, so it is read before the
 /// first frame rather than arriving later and moving the page. Its deadline is
 /// nevertheless launch-sized: a wedged binary is no reason to hide the window.
-pub fn startup_damage() -> Option<usize> {
-    damage_for(STARTUP_BUDGET)
+pub fn startup_health() -> Option<Health> {
+    health_for(STARTUP_BUDGET)
 }
 
-fn damage_for(budget: Duration) -> Option<usize> {
-    let output = run_for(&offhand_program(), &["check", "--porcelain"], budget)?;
-    let text = String::from_utf8_lossy(&output.stdout);
+/// What `offhand check` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Health {
+    pub damaged: usize,
+    /// Whether the daemon can type and read a keyboard. See [`grant_keyboard`].
+    pub keyboard_granted: bool,
+}
 
+fn health_for(budget: Duration) -> Option<Health> {
+    let output = run_for(&offhand_program(), &["check", "--porcelain"], budget)?;
+    parse_health(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_health(text: &str) -> Option<Health> {
     // The verdict line is the handshake: without it this is an older `offhand`
     // that has no idea what was asked of it, and an empty stdout would
     // otherwise read as a clean bill of health.
@@ -115,11 +125,64 @@ fn damage_for(budget: Duration) -> Option<usize> {
         .lines()
         .any(|line| matches!(line.trim(), "whole" | "broken"));
 
-    answered.then(|| {
-        text.lines()
+    answered.then(|| Health {
+        damaged: text
+            .lines()
             .filter(|line| line.starts_with("damaged "))
-            .count()
+            .count(),
+        keyboard_granted: !text.lines().any(|line| line.trim() == "keyboard denied"),
     })
+}
+
+/// Install Offhand's udev rule, which has logind grant `/dev/uinput` and the
+/// keyboards to whoever is logged in at the seat - live, with no group to join
+/// and no logout - then restart the daemon so it starts watching the shortcut.
+///
+/// `pkexec` asks for the password through the desktop's polkit agent, so this
+/// never needs a terminal. The rule replaces the input-group one older
+/// installs asked for.
+#[cfg(target_os = "linux")]
+pub fn grant_keyboard() -> Result<(), String> {
+    use std::io::Write;
+
+    const RULE: &str = include_str!("../../../packaging/70-offhand.rules");
+    const SCRIPT: &str = "install -Dm644 /dev/stdin /etc/udev/rules.d/70-offhand.rules \
+        && rm -f /etc/udev/rules.d/99-offhand-uinput.rules \
+        && udevadm control --reload-rules \
+        && udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc \
+        && udevadm settle";
+
+    let mut child = std::process::Command::new("pkexec")
+        .args(["sh", "-c", SCRIPT])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("Couldn't ask for permission ({err})."))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(RULE.as_bytes())
+            .map_err(|err| format!("Couldn't hand over the rule ({err})."))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("Couldn't ask for permission ({err})."))?;
+    // pkexec's own codes: 126 is the dialog dismissed, 127 no agent to show it.
+    match output.status.code() {
+        Some(0) => service("restart"),
+        Some(126) => Err("Permission wasn't given.".into()),
+        Some(127) => Err("No password prompt is available on this desktop.".into()),
+        _ => Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next()
+            .unwrap_or("Couldn't install the keyboard rule.")
+            .to_string()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn grant_keyboard() -> Result<(), String> {
+    Ok(())
 }
 
 /// Long enough for a real round trip to OpenRouter, not just a local read -
@@ -251,6 +314,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn health_reads_damage_and_keyboard_access_from_one_report() {
+        assert_eq!(
+            parse_health("damaged nemotron/encoder.onnx\nkeyboard denied\nbroken\n"),
+            Some(Health {
+                damaged: 1,
+                keyboard_granted: false
+            })
+        );
+        assert_eq!(
+            parse_health("whole\n"),
+            Some(Health {
+                damaged: 0,
+                keyboard_granted: true
+            })
+        );
+        assert_eq!(parse_health(""), None, "an older offhand gives no verdict");
+    }
 
     #[test]
     fn a_launch_probe_gets_less_time_than_a_button_press() {
