@@ -55,12 +55,28 @@ impl Console {
                     );
                     previous = period;
                 }
+                let menu = self
+                    .entry_menu
+                    .filter(|(open, _)| *open == index)
+                    .map(|(_, menu)| (menu.lift(self.now), matches!(menu, Picker::Opening(_))));
+                let restyle = self.restyles.get(&entry.at);
                 rows = rows.push(entry_row(
                     entry,
                     index,
                     now,
-                    self.just_copied(index),
-                    self.entry_warmth(index),
+                    RowView {
+                        copied: self.just_copied(index),
+                        // A row stays lit while its menu is up, or the menu
+                        // would hang off a row that looks unrelated to it.
+                        warmth: self
+                            .entry_warmth(index)
+                            .max(menu.map_or(0.0, |(lift, _)| lift)),
+                        menu,
+                        restyle,
+                        reveal: restyle
+                            .and_then(|restyle| restyle.since)
+                            .map_or(1.0, |since| progress(since, self.now, FADE)),
+                    },
                 ));
             }
             entry_list(rows)

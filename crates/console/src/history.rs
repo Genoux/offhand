@@ -4,6 +4,7 @@
 //! thing worth opening this window for when you are not dictating, so it has
 //! to be there whether or not anything is running.
 
+use crate::settings::Cleanup as Level;
 use std::path::PathBuf;
 
 /// How many entries the window shows. The file keeps far more; this is what
@@ -16,7 +17,14 @@ pub fn path() -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// What was pasted.
     pub text: String,
+    /// The transcript before cleanup; the same as `text` when nothing changed.
+    pub raw: String,
+    /// Which version `text` is, when the file can say. A pass that fell back
+    /// pasted the raw transcript, so that entry was pasted as `None` whatever
+    /// was asked for.
+    pub pasted: Option<Level>,
     pub spoken: f32,
     pub at: u64,
     /// Why cleanup left the text like this, when it is worth saying. `None`
@@ -82,16 +90,140 @@ pub fn recent() -> Vec<Entry> {
         .take(SHOWN)
         .filter_map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            let text = value.get("text")?.as_str()?.to_owned();
+            let cleanup = Cleanup::read(&value);
             Some(Entry {
-                text: value.get("text")?.as_str()?.to_owned(),
+                raw: value
+                    .get("raw")
+                    .and_then(|raw| raw.as_str())
+                    .map_or_else(|| text.clone(), str::to_owned),
+                pasted: pasted_as(&value, cleanup.as_ref()),
+                text,
                 spoken: value.get("spoken").and_then(|s| s.as_f64()).unwrap_or(0.0) as f32,
                 at: value.get("at").and_then(|a| a.as_u64()).unwrap_or(0),
-                cleanup: Cleanup::read(&value),
+                cleanup,
             })
         })
         .collect();
     entries.truncate(SHOWN);
     entries
+}
+
+/// `None` when the file cannot say. Entries written before the daemon
+/// recorded `level` were Polish or Prompt, and guessing Polish labelled every
+/// Prompt dictation as Polish, so asking for Prompt rewrote one prompt into
+/// another identical-looking one.
+fn pasted_as(value: &serde_json::Value, cleanup: Option<&Cleanup>) -> Option<Level> {
+    // `raw` is written only when it differs, so its absence means the
+    // transcript itself is what was pasted.
+    if cleanup.is_some() || value.get("raw").is_none() {
+        return Some(Level::None);
+    }
+    value
+        .get("level")
+        .and_then(|level| level.as_str())
+        .and_then(Level::parse)
+}
+
+impl Entry {
+    /// The text at `level` when the file already holds it: the raw transcript
+    /// and whatever was pasted. Any other level has to be asked for.
+    pub fn version(&self, level: Level) -> Option<&str> {
+        if Some(level) == self.pasted {
+            Some(&self.text)
+        } else if level == Level::None {
+            Some(&self.raw)
+        } else {
+            None
+        }
+    }
+
+    pub fn text_at<'a>(&'a self, level: Level, restyle: Option<&'a Restyle>) -> Option<&'a str> {
+        self.version(level)
+            .or_else(|| restyle.and_then(|restyle| restyle.written(level)))
+    }
+
+    /// The version on screen and its text. `None` is the pasted text of an
+    /// entry whose level the file never recorded.
+    pub fn shown<'a>(&'a self, restyle: Option<&'a Restyle>) -> (Option<Level>, &'a str) {
+        let level = restyle.and_then(|restyle| restyle.shown).or(self.pasted);
+        let text = level
+            .and_then(|level| self.text_at(level, restyle))
+            .unwrap_or(&self.text);
+        (level, text)
+    }
+}
+
+/// What a version is called in History. Not the Style cards' titles: "Off" is
+/// a setting, and what it leaves behind is the raw transcript.
+pub fn version_name(level: Level) -> &'static str {
+    match level {
+        Level::None => "Raw",
+        Level::Light => "Polish",
+        Level::Prompt => "Prompt",
+    }
+}
+
+/// One entry seen at a level other than the one it was pasted at. Kept by the
+/// window for as long as it is open, never written back: the history file is
+/// the daemon's, and a second writer would race its appends.
+#[derive(Debug, Clone, Default)]
+pub struct Restyle {
+    /// The version on screen, `None` for the pasted one.
+    pub shown: Option<Level>,
+    written: Vec<(Level, String)>,
+    pub writing: Option<Level>,
+    pub failed: Option<(Level, String)>,
+    /// When the shown version last changed, for its fade-in.
+    pub since: Option<std::time::Instant>,
+}
+
+impl Restyle {
+    fn written(&self, level: Level) -> Option<&str> {
+        self.written
+            .iter()
+            .find(|(written, _)| *written == level)
+            .map(|(_, text)| text.as_str())
+    }
+
+    pub fn show(&mut self, level: Option<Level>, now: std::time::Instant) {
+        self.shown = level;
+        self.failed = None;
+        self.since = Some(now);
+    }
+
+    pub fn wrote(&mut self, level: Level, text: String, now: std::time::Instant) {
+        self.writing = None;
+        self.written.push((level, text));
+        self.show(Some(level), now);
+    }
+}
+
+/// `raw` at `level`, through `offhand refine` so the console never carries a
+/// second copy of the refiner or its guards.
+pub fn rewrite(raw: &str, level: Level) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(crate::system::offhand_program())
+        .args(["refine", level.as_str()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not start offhand: {err}"))?;
+    child
+        .stdin
+        .take()
+        .expect("piped above")
+        .write_all(raw.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let output = child.wait_with_output().map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr.trim().trim_start_matches("Error: ").to_owned())
+    }
 }
 
 pub fn period(at: u64, now: u64) -> &'static str {
@@ -237,6 +369,31 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pasted(line: &str) -> Option<Level> {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        pasted_as(&value, Cleanup::read(&value).as_ref())
+    }
+
+    /// A fallback pasted the raw transcript whatever level was asked for, so
+    /// History must mark Raw as pasted and offer that level as a rewrite.
+    #[test]
+    fn the_pasted_version_is_what_reached_the_cursor() {
+        assert_eq!(
+            pasted(r#"{"cleanup":"applied","level":"prompt","raw":"um"}"#),
+            Some(Level::Prompt)
+        );
+        assert_eq!(
+            pasted(r#"{"cleanup":"fell_back","level":"prompt"}"#),
+            Some(Level::None)
+        );
+        assert_eq!(
+            pasted(r#"{"cleanup":"off","level":"none"}"#),
+            Some(Level::None)
+        );
+        assert_eq!(pasted(r#"{"cleanup":"unchanged"}"#), Some(Level::None));
+        assert_eq!(pasted(r#"{"cleanup":"applied","raw":"um"}"#), None);
+    }
 
     #[test]
     fn recent_groups_use_elapsed_time_instead_of_local_midnight() {
