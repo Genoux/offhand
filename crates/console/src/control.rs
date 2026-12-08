@@ -5,12 +5,12 @@
 //! position, and the travel is the part that acknowledges the click.
 
 use crate::theme::{
-    dissolve, mix, ACCENT, BG, BODY, CONTROL_PAD, CONTROL_TEXT, EDGE, FG, HAIRLINE, LINE, MICRO,
-    MUTED, ON_ACCENT, RADIUS, RAIL_ON,
+    dissolve, mix, ACCENT, BG, BODY, CONTROL_PAD, CONTROL_TEXT, EDGE, FAINT, FG, HAIRLINE, LABEL,
+    LINE, MICRO, MUTED, ON_ACCENT, RADIUS, RAIL_ON, RAISED,
 };
 use crate::Message;
 use iced::widget::{button, canvas, column, container, row, slider, text, Canvas, Space};
-use iced::{Background, Border, Color, Element, Fill, Font, Length, Point, Size, Theme};
+use iced::{Background, Border, Color, Element, Fill, Font, Length, Point, Theme};
 
 fn control_border(colour: Color) -> Border {
     Border {
@@ -388,61 +388,141 @@ fn ghost(_theme: &Theme, _status: button::Status) -> button::Style {
         ..Default::default()
     }
 }
-
-/// The slot copy sits in, on the meta line of a transcript. Fixed size at
-/// every warmth so hovering never changes the row's height (see
-/// `entry_row`); only the icon's opacity moves, using the row's own fade so
+/// The slot the row's menu button sits in, on the meta line of a transcript.
+/// Fixed size at every warmth so hovering never changes the row's height (see
+/// `entry_row`); only the glyph's opacity moves, using the row's own fade so
 /// it settles in lockstep with the highlight rather than snapping in on top
-/// of it.
+/// of it. The grey behind it is its own hover, so the row's highlight and
+/// "this is what you are about to click" stay two different things.
 ///
-/// A paper, not a word: drawn rather than picked from a font so it matches
-/// the rest of the chrome instead of arriving as someone else's glyph. Copied
-/// swaps the glyph itself to a checkmark, full opacity and accent - a colour
-/// change alone on the same paper reads as "this button changed colour", not as
-/// "this worked".
-///
-/// A `mouse_area`, not a `button` and not a tooltip: both of those captured
-/// the pointer event the parent row needs to stay hovered, and the tooltip
-/// invalidated layout as it opened, which is what made the highlight drop
-/// whenever the pointer reached the icon.
-const COPY_SLOT: f32 = 20.0;
-const COPY_GLYPH: f32 = 13.0;
+/// Drawn rather than picked from a font so it matches the rest of the chrome
+/// instead of arriving as someone else's glyph. Copied swaps it for a tick in
+/// the accent for as long as `COPIED`, because the menu that held Copy has
+/// already gone and the row is the only place left to say it worked.
+const MORE_SLOT: f32 = 22.0;
+const MORE_GLYPH: f32 = 13.0;
 
-pub(crate) fn copy_btn(index: usize, copied: bool, warmth: f32) -> Element<'static, Message> {
-    let opacity = if copied { 1.0 } else { warmth };
-    let colour = if copied { ACCENT } else { MUTED };
-    button(
-        container(
-            Canvas::new(CopyMark {
-                colour: Color {
-                    a: opacity,
-                    ..colour
-                },
-                checked: copied,
-            })
-            .width(Length::Fixed(COPY_GLYPH))
-            .height(Length::Fixed(COPY_GLYPH)),
+pub(crate) fn more_btn(
+    index: usize,
+    copied: bool,
+    warmth: f32,
+    open: bool,
+) -> Element<'static, Message> {
+    let opacity = if copied || open { 1.0 } else { warmth };
+    crate::interaction::hover(move |hover| {
+        button(
+            container(
+                Canvas::new(Glyph {
+                    colour: dissolve(if copied { ACCENT } else { MUTED }, opacity),
+                    copied,
+                })
+                .width(Length::Fixed(MORE_GLYPH))
+                .height(Length::Fixed(MORE_GLYPH)),
+            )
+            .center(Length::Fixed(MORE_SLOT)),
         )
-        .width(Length::Fixed(COPY_SLOT))
-        .height(Length::Fixed(COPY_SLOT))
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center),
-    )
-    .on_press(Message::Copy(index))
-    .padding(0)
-    .style(|_, _| button::Style::default())
-    .into()
+        .on_press(Message::EntryMenu(index))
+        .padding(0)
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(dissolve(
+                RAIL_ON,
+                if open { 1.0 } else { hover.get() },
+            ))),
+            border: Border {
+                radius: RADIUS.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+    })
 }
 
-/// Two sheets, one offset, for "copy"; a single tick for "copied". Stroke
-/// only, so it thins and fades with whatever colour and alpha it is asked
-/// for rather than filling a blob that fights the rest of the row.
-struct CopyMark {
+/// The surface a menu is drawn on: the microphone dialog's material, at menu
+/// scale, with a deeper shadow because it floats over the rows rather than
+/// over a scrim.
+pub(crate) fn menu_panel<'a>(fade: f32, items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    container(column(items).spacing(1))
+        .padding(4)
+        .width(Length::Fixed(MENU_WIDTH))
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(dissolve(RAISED, fade))),
+            border: control_border(dissolve(EDGE, fade)),
+            shadow: iced::Shadow {
+                color: dissolve(Color::BLACK, 0.45 * fade),
+                offset: iced::Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+const MENU_WIDTH: f32 = 184.0;
+
+/// One line of a menu. The same two states as `option_row`, for the same
+/// reason: `RAIL_ON` follows the pointer, and the accent dot, not a fill, says
+/// which one is current. `tag` is small print on the right ("pasted").
+pub(crate) fn menu_item(
+    label: &'static str,
+    tag: &'static str,
+    current: bool,
+    fade: f32,
+    on_press: Message,
+) -> Element<'static, Message> {
+    let ink = if current { FG } else { MUTED };
+    let mark: Element<'static, Message> = if current {
+        container(Space::new().width(5).height(5))
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(dissolve(ACCENT, fade))),
+                border: Border {
+                    radius: 2.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    } else {
+        Space::new().width(5).into()
+    };
+    crate::interaction::hover(move |hover| {
+        button(
+            row![
+                text(label).size(LABEL).color(dissolve(ink, fade)),
+                Space::new().width(Fill),
+                text(tag).size(MICRO).color(dissolve(FAINT, fade)),
+                mark,
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+        )
+        .width(Fill)
+        .padding([6, 8])
+        .style(move |_theme, _status| button::Style {
+            background: Some(Background::Color(dissolve(RAIL_ON, hover.get() * fade))),
+            border: Border {
+                radius: (RADIUS - 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(on_press)
+        .into()
+    })
+}
+
+/// A rule between groups of menu items, inset from the panel's edge.
+pub(crate) fn menu_rule(fade: f32) -> Element<'static, Message> {
+    container(rule(dissolve(EDGE, fade))).padding([3, 4]).into()
+}
+
+/// Three dots for "more"; a single tick for "copied".
+struct Glyph {
     colour: Color,
-    checked: bool,
+    copied: bool,
 }
 
-impl canvas::Program<Message> for CopyMark {
+impl canvas::Program<Message> for Glyph {
     type State = ();
 
     fn draw(
@@ -454,47 +534,31 @@ impl canvas::Program<Message> for CopyMark {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let stroke = canvas::Stroke::default()
-            .with_width(0.85)
-            .with_color(self.colour)
-            .with_line_cap(canvas::LineCap::Round)
-            .with_line_join(canvas::LineJoin::Round);
-
         // Built from the canvas's own size, as fractions, rather than points
-        // tuned by eye for one fixed box: that's what let the two sheets sit
-        // 1px low the first time round, and would do it again the next time
-        // `COPY_GLYPH` changed. The sheets are placed by an equal-and-opposite
-        // offset from the centre on each axis, which centres the combined
-        // shape by construction - not by re-measuring its bounding box.
+        // tuned by eye for one fixed box, so the glyph stays centred whatever
+        // `MORE_GLYPH` becomes.
         let (w, h) = (bounds.width, bounds.height);
-        let (cx, cy) = (w / 2.0, h / 2.0);
-
-        if self.checked {
+        if self.copied {
             let mut check = canvas::path::Builder::new();
             check.move_to(Point::new(0.127 * w, 0.527 * h));
             check.line_to(Point::new(0.382 * w, 0.800 * h));
             check.line_to(Point::new(0.873 * w, 0.200 * h));
-            frame.stroke(&check.build(), stroke);
+            frame.stroke(
+                &check.build(),
+                canvas::Stroke::default()
+                    .with_width(0.85)
+                    .with_color(self.colour)
+                    .with_line_cap(canvas::LineCap::Round)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
         } else {
-            let (sw, sh) = (0.58 * w, 0.68 * h);
-            let (dx, dy) = (0.12 * w, 0.12 * h);
-            let radius = 0.12 * w.min(h);
-            frame.stroke(
-                &canvas::Path::rounded_rectangle(
-                    Point::new(cx - sw / 2.0 + dx, cy - sh / 2.0 - dy),
-                    Size::new(sw, sh),
-                    radius.into(),
-                ),
-                stroke,
-            );
-            frame.stroke(
-                &canvas::Path::rounded_rectangle(
-                    Point::new(cx - sw / 2.0 - dx, cy - sh / 2.0 + dy),
-                    Size::new(sw, sh),
-                    radius.into(),
-                ),
-                stroke,
-            );
+            let radius = 0.09 * w;
+            for x in [0.18, 0.5, 0.82] {
+                frame.fill(
+                    &canvas::Path::circle(Point::new(x * w, h / 2.0), radius),
+                    self.colour,
+                );
+            }
         }
         vec![frame.into_geometry()]
     }

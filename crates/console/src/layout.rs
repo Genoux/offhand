@@ -5,24 +5,34 @@
 //! a row that knows its own padding is a row that cannot be indented by
 //! half a step on one screen and not the next.
 
-use crate::control::{copy_btn, hairline};
+use crate::control::{hairline, menu_item, menu_panel, menu_rule, more_btn};
 use crate::format::{clip_tail, display_path};
 use crate::theme::{
-    mix, BG, BODY, CONTENT_RIGHT, ENTRY_INSET, FAINT, FG, GROUP_GAP, GROUP_PAD, LABEL_GAP, MICRO,
-    MUTED, PAGE_TOP, RADIUS, RAIL_ON, ROW_PAD, SCROLL_PAD, TITLE,
+    dissolve, mix, BG, BODY, CONTENT_RIGHT, ENTRY_INSET, FAINT, FG, GROUP_GAP, GROUP_PAD,
+    LABEL_GAP, MICRO, MUTED, PAGE_TOP, RADIUS, RAIL_ON, ROW_PAD, SCROLL_PAD, TITLE,
 };
-use crate::{history, Message, Section};
+use crate::{history, settings, Message, Section};
 use iced::widget::{button, column, container, responsive, row, scrollable, text, Space};
 use iced::{Background, Border, Color, Element, Fill, Length};
 
-// The copy slot remains in layout while its emphasis changes. List-level exit
-// tracking avoids flicker when the pointer crosses a nested copy control.
+/// How one History row is drawn, beyond the entry itself.
+pub(crate) struct RowView<'a> {
+    pub copied: bool,
+    pub warmth: f32,
+    /// The menu's fade and whether it still takes clicks, while it is up.
+    pub menu: Option<(f32, bool)>,
+    pub restyle: Option<&'a history::Restyle>,
+    /// 0 to 1, how far the version on screen has faded in since it changed.
+    pub reveal: f32,
+}
+
+// The menu button keeps its slot while its emphasis changes. List-level exit
+// tracking avoids flicker when the pointer crosses into it.
 pub(crate) fn entry_row<'a>(
     entry: &'a history::Entry,
     index: usize,
     now: u64,
-    copied: bool,
-    warmth: f32,
+    view: RowView<'a>,
 ) -> Element<'a, Message> {
     let when = history::ago(entry.at, now);
     let when = if when.is_empty() {
@@ -30,21 +40,43 @@ pub(crate) fn entry_row<'a>(
     } else {
         when
     };
+    let (level, shown) = entry.shown(view.restyle);
+    let writing = view.restyle.and_then(|restyle| restyle.writing);
     let duration = history::duration(entry.spoken);
-    let words = crate::format::plural(entry.text.split_whitespace().count() as u32, "word");
-    let copy = copy_btn(index, copied, 0.65 + warmth * 0.35);
-    let transcript = text(&entry.text).size(BODY).line_height(1.65).color(FG);
-    // Same small print as the time and the word count, and in the same colour:
-    // this answers "why does this one still have my stumbles in it", which is a
-    // fact about the dictation rather than a fault to alarm anybody with.
-    let cleanup = entry.cleanup.as_ref().map(|cleanup| {
-        let label = text(format!("· {}", cleanup.label()))
-            .size(MICRO)
-            .color(FAINT);
-        match cleanup.detail() {
-            // The guard that refused the model's answer, which is the whole
-            // reason this line exists: "cleanup skipped" on its own leaves the
-            // same question it was added to answer.
+    let words = crate::format::plural(shown.split_whitespace().count() as u32, "word");
+    let transcript = text(shown).size(BODY).line_height(1.65).color(dissolve(
+        FG,
+        if writing.is_some() { 0.4 } else { view.reveal },
+    ));
+    // Small print beside the time, in the same colour: it answers "why does
+    // this one still have my stumbles in it", or names the version on screen
+    // when it is not the one that was pasted, so a row switched last week is
+    // never mistaken for what went to the cursor.
+    let failed = view.restyle.and_then(|restyle| restyle.failed.as_ref());
+    let (note, detail): (Option<String>, Option<&str>) = if let Some(level) = writing {
+        (Some(format!("{}…", history::version_name(level))), None)
+    } else if let Some((level, why)) = failed {
+        (
+            Some(format!("{} failed", history::version_name(*level))),
+            Some(why.as_str()),
+        )
+    } else if let Some(level) = level.filter(|level| Some(*level) != entry.pasted) {
+        (Some(history::version_name(level).to_owned()), None)
+    } else {
+        (
+            entry
+                .cleanup
+                .as_ref()
+                .map(|cleanup| cleanup.label().to_owned()),
+            entry.cleanup.as_ref().and_then(|cleanup| cleanup.detail()),
+        )
+    };
+    let note = note.map(|note| {
+        let label = text(format!("· {note}")).size(MICRO).color(FAINT);
+        match detail {
+            // Why it did not work, which is the whole reason the line exists:
+            // "skipped" or "failed" on its own leaves the question it was
+            // added to answer.
             Some(why) => Element::from(iced::widget::tooltip(
                 label,
                 container(text(why).size(MICRO))
@@ -55,6 +87,47 @@ pub(crate) fn entry_row<'a>(
             None => Element::from(label),
         }
     });
+
+    let open = view.menu.is_some_and(|(_, open)| open);
+    let menu = view.menu.map(|(fade, _)| {
+        // An entry whose level was never recorded offers its pasted text
+        // under that name rather than claim a level it may not have been.
+        let unknown = entry.pasted.is_none().then(|| {
+            menu_item(
+                "Pasted",
+                "",
+                level.is_none(),
+                fade,
+                Message::ShowAs(index, None),
+            )
+        });
+        let mut items: Vec<Element<'a, Message>> = unknown
+            .into_iter()
+            .chain(settings::Cleanup::ALL.into_iter().map(|item| {
+                menu_item(
+                    history::version_name(item),
+                    if Some(item) == entry.pasted {
+                        "pasted"
+                    } else {
+                        ""
+                    },
+                    Some(item) == level,
+                    fade,
+                    Message::ShowAs(index, Some(item)),
+                )
+            }))
+            .collect();
+        items.push(menu_rule(fade));
+        items.push(menu_item("Copy", "", false, fade, Message::Copy(index)));
+        menu_panel(fade, items)
+    });
+    let more = crate::menu::anchored(
+        more_btn(index, view.copied, view.warmth, open),
+        menu,
+        open,
+        Message::CloseEntryMenu,
+    );
+
     let content = column![
         row![
             text(when).size(MICRO).color(MUTED),
@@ -62,16 +135,17 @@ pub(crate) fn entry_row<'a>(
                 .size(MICRO)
                 .color(FAINT),
         ]
-        .extend(cleanup)
+        .extend(note)
         .push(Space::new().width(Fill))
-        .push(copy)
+        .push(more)
         .spacing(6)
         .align_y(iced::Center),
-        Space::new().height(7),
+        Space::new().height(4),
         transcript,
     ];
+    let warmth = view.warmth;
     let body = container(content)
-        .padding([14.0, ENTRY_INSET])
+        .padding(ENTRY_INSET)
         .width(Fill)
         .style(move |_theme| container::Style {
             background: Some(Background::Color(mix(

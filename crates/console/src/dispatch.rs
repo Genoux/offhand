@@ -44,6 +44,13 @@ impl Console {
         )
     }
 
+    /// Fades the open menu out; one already closing keeps its own clock.
+    fn close_entry_menu(&mut self) {
+        if let Some((index, Picker::Opening(_))) = self.entry_menu {
+            self.entry_menu = Some((index, Picker::Closing(std::time::Instant::now())));
+        }
+    }
+
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::BannersAllocated(results) => {
@@ -100,6 +107,9 @@ impl Console {
                 // `moving` goes quiet.
                 if self.picking_input.is_some_and(|picker| picker.spent(now)) {
                     self.picking_input = None;
+                }
+                if self.entry_menu.is_some_and(|(_, menu)| menu.spent(now)) {
+                    self.entry_menu = None;
                 }
                 let mut finished = Task::none();
                 if let Some(fading) = self.fading.as_mut() {
@@ -183,6 +193,7 @@ impl Console {
                 self.entries = entries;
                 self.days = days;
                 self.copied = None;
+                self.entry_menu = None;
                 self.entry_motion.clear();
                 if std::mem::take(&mut self.history_dirty) {
                     return self.refresh_history();
@@ -425,9 +436,53 @@ impl Console {
                 }
             }
             Message::Copy(index) => {
-                if let Some(text) = self.entries.get(index).map(|entry| entry.text.clone()) {
+                self.close_entry_menu();
+                if let Some(entry) = self.entries.get(index) {
+                    let text = entry.shown(self.restyles.get(&entry.at)).1.to_owned();
                     self.copied = Some((index, std::time::Instant::now()));
                     return iced::clipboard::write(text);
+                }
+            }
+            Message::EntryMenu(index) => {
+                let now = std::time::Instant::now();
+                self.entry_menu = match self.entry_menu {
+                    Some((open, Picker::Opening(_))) if open == index => {
+                        Some((open, Picker::Closing(now)))
+                    }
+                    _ => Some((index, Picker::Opening(now))),
+                };
+            }
+            Message::CloseEntryMenu => self.close_entry_menu(),
+            Message::ShowAs(index, level) => {
+                self.close_entry_menu();
+                let Some(entry) = self.entries.get(index) else {
+                    return Task::none();
+                };
+                let now = std::time::Instant::now();
+                let restyle = self.restyles.entry(entry.at).or_default();
+                match level {
+                    Some(level) if entry.text_at(level, Some(restyle)).is_none() => {
+                        if restyle.writing.is_none() {
+                            restyle.writing = Some(level);
+                            restyle.failed = None;
+                            let (at, raw) = (entry.at, entry.raw.clone());
+                            return Task::perform(
+                                async move { history::rewrite(&raw, level) },
+                                move |result| Message::Restyled(at, level, result),
+                            );
+                        }
+                    }
+                    _ => restyle.show(level, now),
+                }
+            }
+            Message::Restyled(at, level, result) => {
+                let restyle = self.restyles.entry(at).or_default();
+                match result {
+                    Ok(text) => restyle.wrote(level, text, std::time::Instant::now()),
+                    Err(why) => {
+                        restyle.writing = None;
+                        restyle.failed = Some((level, why));
+                    }
                 }
             }
             Message::Daemon(daemon::Event::Disconnected) => {

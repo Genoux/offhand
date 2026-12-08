@@ -19,6 +19,7 @@ mod format;
 mod history;
 mod interaction;
 mod layout;
+mod menu;
 mod motion;
 mod openrouter;
 mod screen;
@@ -38,7 +39,7 @@ use crate::control::{action_msg, card_rule, pip, toggle, value_slider, vertical_
 use crate::format::{commas, plural, trend};
 use crate::layout::{
     branded_section_shell, entry_list, entry_row, fact_path, fact_row, group, heading, inert, nav,
-    page_shell, scroll, scroll_inset, setting,
+    page_shell, scroll, scroll_inset, setting, RowView,
 };
 use crate::theme::{
     mix, progress, ACCENT, BG, BODY, CALENDAR_DAYS, CARD_RADIUS, CONTENT_RIGHT, COPIED, DISPLAY,
@@ -349,8 +350,17 @@ enum Message {
     /// Which transcript the pointer is over, so History can light the row and
     /// offer copy without those being permanent chrome.
     HoverEntry(Option<usize>),
-    /// Put one transcript on the clipboard.
+    /// Put one transcript, in the version on screen, on the clipboard.
     Copy(usize),
+    /// Open or close one transcript's menu.
+    EntryMenu(usize),
+    /// A click outside the open menu, or Escape.
+    CloseEntryMenu,
+    /// Show one transcript at a level, asking for it if it was never written;
+    /// `None` is the pasted text.
+    ShowAs(usize, Option<settings::Cleanup>),
+    /// `offhand refine` answered for the entry recorded at this time.
+    Restyled(u64, settings::Cleanup, Result<String, String>),
     /// The Overview banner's action: the setup/repair screen for a model
     /// fault, the keyboard grant when access is missing, Settings otherwise.
     BeginSetup,
@@ -427,6 +437,11 @@ struct Console {
     /// Which row was last copied and when, so its button can say so and then
     /// go back to saying what it does.
     copied: Option<(usize, std::time::Instant)>,
+    /// The transcript whose menu is open or fading out, by index.
+    entry_menu: Option<(usize, Picker)>,
+    /// Entries seen at another level, by the time they were recorded: an
+    /// index would point at a different entry once a new dictation arrives.
+    restyles: std::collections::HashMap<u64, history::Restyle>,
     /// Per-day rollup for the Overview's calendar and week numbers, oldest
     /// day first.
     days: Vec<history::Day>,
@@ -537,6 +552,8 @@ impl Console {
                 picking_input: None,
                 entries,
                 copied: None,
+                entry_menu: None,
+                restyles: std::collections::HashMap::new(),
                 days: history::daily(CALENDAR_DAYS),
                 // Already checking, because it is: the check goes out with
                 // this window. Left at Unknown, About would read "not checked
@@ -661,6 +678,14 @@ impl Console {
                 .values()
                 .any(|motion| motion.moving(self.now))
             || self.copied.is_some_and(|(_, at)| running(at, COPIED))
+            || self
+                .entry_menu
+                .is_some_and(|(_, menu)| running(menu.since(), FADE))
+            || self
+                .restyles
+                .values()
+                .filter_map(|restyle| restyle.since)
+                .any(|since| running(since, FADE))
             || self
                 .toggle_motion
                 .values()
