@@ -36,15 +36,17 @@ pub enum Cleanup {
     None,
     #[default]
     Light,
+    Prompt,
 }
 
 impl Cleanup {
-    pub const ALL: [Self; 2] = [Self::None, Self::Light];
+    pub const ALL: [Self; 3] = [Self::None, Self::Light, Self::Prompt];
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
             "light" => Some(Self::Light),
+            "prompt" => Some(Self::Prompt),
             // See `offhand::refine::Cleanup::parse`: an existing `medium` or
             // `hard` file must still round-trip through the window as Light
             // rather than reset the setting on open.
@@ -57,7 +59,13 @@ impl Cleanup {
         match self {
             Self::None => "none",
             Self::Light => "light",
+            Self::Prompt => "prompt",
         }
+    }
+
+    /// Still being tried out, so its card says so.
+    pub fn experimental(self) -> bool {
+        matches!(self, Self::Prompt)
     }
 
     /// Card title, and the one line under it. Written for someone choosing,
@@ -75,6 +83,10 @@ impl Cleanup {
                 "Polish",
                 "Fixes grammar and punctuation, and removes stumbles. Keeps your wording.",
             ),
+            Self::Prompt => (
+                "Prompt",
+                "Rewrites what you said as a clear prompt for an AI. Keeps your point, not your wording.",
+            ),
         }
     }
 
@@ -86,7 +98,10 @@ impl Cleanup {
     /// never reaches the cloud editor, so its card can only show what the
     /// recogniser produced. Light is measured against that same
     /// input, not written: `tests/refine.rs` feeds it to the real model and
-    /// checks the split these lines claim.
+    /// checks the split these lines claim. Prompt is the same input through
+    /// Flash-Lite 3.1, identical over three runs on 2026-12-06. An earlier
+    /// prompt wrote "Identify and fix" here, turning a complaint into an order;
+    /// handing doubt to the assistant is why it now asks for a diagnosis first.
     ///
     /// Chosen because it is the shortest sentence found that shows the step:
     /// "what we built don't work good" becomes "we built doesn't work well"
@@ -111,6 +126,9 @@ impl Cleanup {
                 "Um, I think the thing what we built don't work good on mobile, you know."
             }
             Self::Light => "I think the thing we built doesn't work well on mobile, you know.",
+            Self::Prompt => {
+                "Analyze the current project to identify why it is not functioning correctly on mobile devices and provide a plan to fix these issues."
+            }
         }
     }
 }

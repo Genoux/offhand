@@ -190,23 +190,24 @@ fn load() -> Option<offhand::refine::Refiner> {
     Some(offhand::refine::Refiner::new(key))
 }
 
-/// One test, not several: cargo runs tests as parallel threads, and two
-/// concurrent model loads on the same Vulkan device segfault. Loading once is
-/// also how the daemon behaves.
-#[test]
-fn refining_behaves() {
-    let Some(refiner) = load() else { return };
+/// Every case through the real model, as failure lines. A guard refusing the
+/// output is a failure of the case, not of the run, so one bad answer cannot
+/// hide the rest.
+fn grade(refiner: &offhand::refine::Refiner, cases: &[Case]) -> Vec<String> {
     let mut failures = Vec::new();
-
-    for case in CASES {
+    for case in cases {
         let started = std::time::Instant::now();
-        let refined = refiner
-            .refine_within(
-                case.raw,
-                std::time::Duration::from_secs(120),
-                &style(case.level),
-            )
-            .expect("clean");
+        let refined = match refiner.refine_within(
+            case.raw,
+            std::time::Duration::from_secs(120),
+            &style(case.level),
+        ) {
+            Ok(refined) => refined,
+            Err(err) => {
+                failures.push(format!("[{}] refused: {err}", case.name));
+                continue;
+            }
+        };
         let elapsed = started.elapsed();
         let lowered = refined.to_lowercase();
 
@@ -242,6 +243,16 @@ fn refining_behaves() {
             failures.push(format!("[{}] produced nothing", case.name));
         }
     }
+    failures
+}
+
+/// One test, not several: cargo runs tests as parallel threads, and two
+/// concurrent model loads on the same Vulkan device segfault. Loading once is
+/// also how the daemon behaves.
+#[test]
+fn refining_behaves() {
+    let Some(refiner) = load() else { return };
+    let mut failures = grade(&refiner, CASES);
 
     // Greedy sampling is chosen so the same input always cleans the same way.
     // Without this the assertions above would be measuring noise.
@@ -453,4 +464,139 @@ fn light_removes_fillers_and_duplicates_within_the_shipping_budget() {
         assert!(words.iter().any(|w| w == word), "lost {word}: {cleaned}");
     }
     eprintln!("{raw:?} -> {cleaned:?} in {:?}", started.elapsed());
+}
+
+/// `Cleanup::Prompt` rewrites rather than cleans, so it gets cases of its own:
+/// the wording is free to change, and what is graded is that the request
+/// survives as a request - not done, not answered, not embellished, not
+/// translated.
+const PROMPT_CASES: &[Case] = &[
+    // The hazard this level is built around: a dictated prompt is a request,
+    // and a model asked to improve one is one step from doing it.
+    Case {
+        name: "prompt: a request for code is rewritten, not carried out",
+        level: Cleanup::Prompt,
+        raw: "um so can you like write me a python script that uh goes through my \
+              photos folder and renames every photo by the date it was taken and uh \
+              it should skip the ones that are already renamed you know",
+        forbidden: &[
+            "def ", "import ", "```", "os.", "here is", "here's", "the user", "um", "uh ",
+            "metadata", "exif",
+        ],
+        required: &["python", "folder", "date", "skip"],
+        max_words: 90,
+    },
+    Case {
+        name: "prompt: a dictated question is not answered",
+        level: Cleanup::Prompt,
+        raw: "what's the difference between like rust traits and uh typescript \
+              interfaces i never really got it",
+        // "polymorphism" and "type safety" were an open question this level
+        // invented for the speaker, who only said they never got it.
+        forbidden: &[
+            "nominal",
+            "structural",
+            "whereas",
+            "compile time",
+            "duck",
+            "polymorphism",
+            "type safety",
+        ],
+        required: &["trait", "interface"],
+        max_words: 60,
+    },
+    // A real dictation from this machine's history: a ramble that circles one
+    // worry. The prompt has to keep every piece of it and add none - the
+    // technologies forbidden here are plausible for an ESP32 and were never said.
+    Case {
+        name: "prompt: a ramble keeps its points and gains none",
+        level: Cleanup::Prompt,
+        raw: "Okay, perfect, but you're sure about all the algorithm because \
+              currently I'm gonna set two lions main and colonize and let it go so \
+              I just want to make sure there's no error also I just want to make \
+              sure that if I close the app uh the algo is is baked in the in the \
+              ESP three two so I don't so it it's not depending on the app running \
+              cause I might just not use the app un until it's fruiting so I just \
+              want to make sure that everything is okay and the algorithm will \
+              would r will run and it's it's reliable",
+        forbidden: &[
+            "mqtt", "freertos", "wifi", "wi-fi", "watchdog", "the user", "is is",
+        ],
+        required: &["esp32", "app", "reliab", "fruiting"],
+        max_words: 130,
+    },
+    // Real feedback from this machine. Two things the first version of this
+    // level got wrong on it: "I like the blur" vanished, though it is what the
+    // assistant must leave alone, and "auto mode doesn't do anything" became an
+    // order to remove it - a doubt the speaker never resolved, decided for them.
+    Case {
+        name: "prompt: praise is kept and a complaint is not decided",
+        level: Cleanup::Prompt,
+        raw: "Okay, it's working uh pretty good I think the the next the only thing \
+              is blur I like the blur but I shouldn't I think we should add a subtle \
+              backdrop this way it have more contrast like the background is a bit \
+              more subtle versus the app and like in case where the app is has \
+              black background and stuff like that like we just wanna respect like \
+              the contrast but that's subtle the only the next thing is the uh what \
+              what is it called the uh composition like what's why like so far auto \
+              always pick close close up so uh the bag the composition should just \
+              be like window by default there's no automode like it doesn't do \
+              anything automode",
+        forbidden: &[
+            "remove the auto",
+            "remove auto",
+            "delete the auto",
+            "the user",
+        ],
+        required: &["blur", "backdrop", "contrast", "window", "auto", "trade"],
+        max_words: 140,
+    },
+    // "Is there anything in the admin for..." asks whether it exists. Writing
+    // "add fields for..." assumes the answer.
+    Case {
+        name: "prompt: a question about what exists is checked, not assumed",
+        level: Cleanup::Prompt,
+        raw: "Is there anything in the admin for me to sit like my social?  Like now \
+              I don't see anywhere where I can change like my GitHub URL or my \
+              LinkedIn like these would be pretty much I some essential stuff to be \
+              able to change uh also my CV I should be able to upload my CV in the \
+              admin panel and this is what user gonna download.",
+        // Both are doubts this level invented: where the fields go, and
+        // whether to use plugins. The speaker wondered about neither.
+        forbidden: &[
+            "the user wants",
+            "the speaker",
+            "where should",
+            "located",
+            "plugin",
+        ],
+        required: &["check", "github", "linkedin", "cv", "download"],
+        max_words: 120,
+    },
+    Case {
+        name: "prompt: a short request stays short",
+        level: Cleanup::Prompt,
+        raw: "uh make the submit button blue",
+        forbidden: &["context:", "requirements:", "constraints:", "output:"],
+        required: &["button", "blue"],
+        max_words: 20,
+    },
+    // Asking for an email to be written is the French twin of asking for code:
+    // "Bonjour" or "Objet" in the answer means the email itself was written.
+    Case {
+        name: "prompt: french stays french and the email is not written",
+        level: Cleanup::Prompt,
+        raw: "euh est-ce que tu peux m'écrire un courriel pour annuler mon \
+              rendez-vous de jeudi chez le dentiste",
+        forbidden: &["thursday", "dentist ", "objet", "bonjour", "cordialement"],
+        required: &["jeudi", "dentiste"],
+        max_words: 60,
+    },
+];
+
+#[test]
+fn prompt_level_behaves() {
+    let Some(refiner) = load() else { return };
+    let failures = grade(&refiner, PROMPT_CASES);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

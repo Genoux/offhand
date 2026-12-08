@@ -38,6 +38,7 @@
 #   none     types exactly what you said
 #   light    fixes grammar and punctuation, and removes stumbles
 #            (medium and hard are still read, and mean light)
+#   prompt   experimental: rewrites what you said as a prompt for an AI
 #
 # cleanup = light
 
