@@ -28,6 +28,7 @@ COMMANDS
     retry [N]        Replay a saved dictation, counting back from the newest.
                      Needs record_debug in the config.
     inject [TEXT]    Type text after 3s, to test injection on its own
+    refine LEVEL     Clean the text on stdin at none, light or prompt and print it
     SECONDS          Record, transcribe and print. Default 5.
     FILE.wav         Transcribe a file and time the recogniser
     help             This text
@@ -183,6 +184,18 @@ fn run() -> Result<()> {
         return inject::Injector::new()?.inject(&text);
     }
 
+    // History shows a dictation at another level through this rather than by
+    // linking the refiner into the console, so a restyled entry passes the
+    // same guards a dictation does.
+    if command(&args) == Some("refine") {
+        let level = args
+            .iter()
+            .skip_while(|arg| arg.as_str() != "refine")
+            .nth(1)
+            .map(String::as_str);
+        return refine_stdin(&settings, level);
+    }
+
     // The key is what the models used to be: without it there is nothing to
     // dictate to, and a daemon that starts anyway is one whose hotkey silently
     // does nothing. Under systemd this notification is the difference between
@@ -287,6 +300,17 @@ fn command(args: &[String]) -> Option<&str> {
 fn wants_usage(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "help" || arg == "--help" || arg == "-h")
+}
+
+fn refine_stdin(settings: &config::Config, level: Option<&str>) -> Result<()> {
+    let Some(level) = level.and_then(refine::Cleanup::parse) else {
+        bail!("usage: offhand refine none|light|prompt < text");
+    };
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+    let refiner = refine::Refiner::new(settings.openrouter_key.clone().unwrap_or_default());
+    println!("{}", refiner.refine(&raw, &refine::Style::current(level))?);
+    Ok(())
 }
 
 /// `offhand retry [n]` - put a saved dictation back through the pipeline.
