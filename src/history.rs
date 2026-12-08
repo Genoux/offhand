@@ -39,6 +39,9 @@ pub struct Record<'a> {
     /// Why `text` looks the way it does. Recorded because `raw`'s absence
     /// cannot say: see [`crate::refine::Outcome`].
     pub outcome: crate::refine::Outcome,
+    /// The level `text` was asked for, which `outcome` alone cannot say: an
+    /// applied pass is Polish or Prompt, and History offers the others.
+    pub level: crate::refine::Cleanup,
 }
 
 /// Append one dictation. Best effort in every direction: a full disk or a
@@ -60,6 +63,7 @@ fn append_to(path: &std::path::Path, record: Record<'_>) {
         paste_ms,
         at,
         outcome,
+        level,
     } = record;
 
     let mut line = json!({
@@ -68,6 +72,7 @@ fn append_to(path: &std::path::Path, record: Record<'_>) {
         "spoken": spoken,
         "paste_ms": paste_ms,
         "cleanup": outcome.as_str(),
+        "level": level.as_str(),
     });
     if raw != text {
         line["raw"] = json!(raw);
@@ -145,6 +150,7 @@ mod tests {
             paste_ms: 0,
             at: 0,
             outcome: crate::refine::Outcome::Applied,
+            level: crate::refine::Cleanup::Light,
         }
     }
 
@@ -171,6 +177,7 @@ mod tests {
         assert_eq!(first["reason"], "refining exceeded 2.5s");
         let second: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(second["cleanup"], "applied");
+        assert_eq!(second["level"], "light");
         assert!(second.get("reason").is_none());
         std::fs::remove_file(path).unwrap();
     }
