@@ -481,8 +481,8 @@ struct Console {
 
     now: std::time::Instant,
     nav_motion: [motion::Transition; 6],
-    cleanup_selection: [motion::Transition; 2],
-    cleanup_hover: [motion::Transition; 2],
+    cleanup_selection: [motion::Transition; settings::Cleanup::ALL.len()],
+    cleanup_hover: [motion::Transition; settings::Cleanup::ALL.len()],
     entry_motion: std::collections::HashMap<usize, motion::Transition>,
     /// When each toggle last flipped, so its knob can travel rather than jump.
     toggle_motion: std::collections::HashMap<&'static str, motion::Transition>,

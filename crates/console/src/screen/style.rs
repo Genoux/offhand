@@ -27,7 +27,7 @@ impl Console {
 
             let banner = super::editorial::banner(
                 "A little polish.\nStill your voice.",
-                "Keep every word as spoken, or tidy up the stumbles.",
+                "Keep every word as spoken, tidy up the stumbles, or turn it into a prompt.",
                 wide,
                 false,
                 super::editorial::Photo::Woodland,
@@ -97,6 +97,8 @@ impl Console {
                 text(title)
                     .size(DISPLAY)
                     .color(if locked { MUTED } else { FG }),
+                Space::new().width(10),
+                experimental_tag(level.experimental()),
                 Space::new().width(Fill),
                 indicator,
             ]
@@ -145,4 +147,24 @@ impl Console {
         .on_exit(Message::HoverCleanup(None))
         .into()
     }
+}
+
+/// Marks a level that is still being tried out. Always laid out, empty when
+/// the level is settled, so the titles beside it sit at the same height on
+/// every card.
+fn experimental_tag(shown: bool) -> Element<'static, Message> {
+    if !shown {
+        return Space::new().into();
+    }
+    container(text("Experimental").size(MICRO).color(ACCENT))
+        .padding([2, 8])
+        .style(|_| container::Style {
+            border: Border {
+                radius: 8.0.into(),
+                width: HAIRLINE,
+                color: mix(BG, ACCENT, 0.5),
+            },
+            ..Default::default()
+        })
+        .into()
 }
