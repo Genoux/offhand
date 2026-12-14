@@ -32,10 +32,9 @@
 # keeps the speakers out of the microphone; too low just mutes your music.
 # duck = 50
 
-# How much the refining model may change what you said, matching the Style screen
-# in the Offhand window:
+# Choose the cleanup level under Style in Offhand.
 #
-#   none     types exactly what you said
+#   none     pastes the local transcript, without a network request
 #   light    fixes grammar and punctuation, and removes stumbles
 #            (medium and hard are still read, and mean light)
 #   prompt   experimental: rewrites what you said as a prompt for an AI
@@ -48,14 +47,12 @@
 # the level you picked in the window.
 # refine = true
 
-# The OpenRouter key every dictation is transcribed and refined through. There
-# is no default and no local fallback: without this, the hotkey has nothing to
-# talk to and the daemon says so rather than starting.
+# Optional OpenRouter key for paid text cleanup through OpenAI. Audio stays local. Offhand
+# pastes the local transcript when the key is missing or an edit fails.
 #
-# Easier to paste into Settings than to type here - the window writes this file
-# 0600, which matters once it holds a credential you are billed for. If you set
-# it by hand, chmod it yourself.
-# openrouter_key = "sk-or-v1-..."
+# For a private installation, provision this only in the local config (mode
+# 0600). Never put a real key in a template or a distributable build.
+# openrouter_key = YOUR_KEY
 
 # Keep every dictation's audio under ~/.local/share/offhand/recordings. This is
 # what `offhand retry` reads; without it there is nothing to replay and no way to
