@@ -64,7 +64,15 @@ impl Console {
                 self.now = std::time::Instant::now();
                 self.page_motion.reveal();
             }
-            Message::Select(section) => {
+            Message::ShowUpdates | Message::Select(_) => {
+                let (section, offset) = if let Message::Select(section) = message {
+                    (section, iced::widget::scrollable::RelativeOffset::START)
+                } else {
+                    (
+                        Section::Settings,
+                        iced::widget::scrollable::RelativeOffset::END,
+                    )
+                };
                 self.cancel_chord_capture();
                 if self.section != section && self.banners_ready {
                     self.now = std::time::Instant::now();
@@ -78,9 +86,11 @@ impl Console {
                 for hover in self.entry_motion.values_mut() {
                     hover.set(0.0, now);
                 }
+                let scroll = iced::widget::operation::snap_to(layout::PANE, offset);
                 if section == Section::Settings {
-                    return self.refresh_peripherals();
+                    return Task::batch([scroll, self.refresh_peripherals()]);
                 }
+                return scroll;
             }
             Message::Tick(now) => {
                 // The gap since the last frame, which is what the bar's easing
@@ -122,7 +132,7 @@ impl Console {
             }
             Message::Hover(section) => {
                 let now = std::time::Instant::now();
-                for (index, item) in Section::ALL.into_iter().enumerate() {
+                for (index, item) in Section::RAIL.into_iter().enumerate() {
                     self.nav_motion[index].set(if section == Some(item) { 1.0 } else { 0.0 }, now);
                 }
             }
@@ -130,7 +140,7 @@ impl Console {
                 let now = std::time::Instant::now();
                 for (index, item) in settings::Cleanup::ALL.into_iter().enumerate() {
                     self.cleanup_hover[index].set(
-                        if level == Some(item) && self.settings.cleanup != item {
+                        if level == Some(item) && self.settings.effective_cleanup() != item {
                             1.0
                         } else {
                             0.0
@@ -180,6 +190,9 @@ impl Console {
                 return self.persist();
             }
             Message::SetCleanup(level) => {
+                if level.needs_key() && !self.settings.cleanup_configured {
+                    return Task::none();
+                }
                 self.settings.cleanup = level;
                 let now = std::time::Instant::now();
                 for (index, item) in settings::Cleanup::ALL.into_iter().enumerate() {
@@ -190,7 +203,7 @@ impl Console {
             }
             Message::HistoryLoaded(entries, days) => {
                 self.history_pending = false;
-                self.entries = entries;
+                history::refresh(&mut self.entries, entries);
                 self.days = days;
                 self.copied = None;
                 self.entry_menu = None;
@@ -234,6 +247,14 @@ impl Console {
             // missing or damaged speech model needs the actual download, so
             // that is the only case that opens the setup screen.
             Message::BeginSetup => {
+                if let Some(state) = self.download.as_mut() {
+                    if state.start_error.take().is_some() {
+                        return self.setup_usable();
+                    }
+                    if !matches!(state.phase, setup::Phase::Failed(_)) {
+                        return Task::none();
+                    }
+                }
                 match self.install_problem() {
                     None => {
                         self.section = Section::Settings;
@@ -263,53 +284,34 @@ impl Console {
                 return Task::none();
             }
             Message::SetupEvent(event) => {
-                if let Some(state) = self.download.as_mut() {
-                    state.apply(event);
+                let Some(state) = self.download.as_mut() else {
+                    return Task::none();
+                };
+                state.apply(event);
+                if state.phase == setup::Phase::Done {
+                    // The installer verified every file. Check keyboard access
+                    // again asynchronously when the console opens.
+                    if let Some(health) = &mut self.health {
+                        health.damaged = 0;
+                    }
                 }
-
-                let over = !self
-                    .download
-                    .as_ref()
-                    .is_some_and(setup::State::downloading);
-
-                // Setup keeps its state until it has faded out; anything else
-                // is done with the moment it stops, and what is on disk has
-                // just changed.
-                if over && !self.showing_setup {
-                    self.download = None;
-                    self.health = system::startup_health();
-                }
-
                 return self.setup_usable();
             }
             Message::SetupStarted(result) => {
-                let started = result.is_ok();
-                if let Some(state) = self.download.as_mut() {
-                    state.starting_daemon = false;
-                    match result {
-                        Ok(()) => {
-                            state.daemon_started = true;
-                            state.start_error = None;
+                let Some(state) = self.download.as_mut().filter(|s| s.starting_daemon) else {
+                    return Task::none();
+                };
+                state.starting_daemon = false;
+                match result {
+                    Ok(()) => state.daemon_started = true,
+                    Err(err) => {
+                        state.start_error = Some(err);
+                        if self.daemon.activity == daemon::Activity::Starting {
+                            self.daemon = daemon::State::default();
                         }
-                        Err(err) => state.start_error = Some(err),
                     }
                 }
-
-                if started {
-                    self.daemon.activity = daemon::Activity::Starting;
-                    // What the veil is about to reveal has to be true before it
-                    // starts moving, not after. `damage` was refreshed only in
-                    // `leave_setup`, which runs when the fade ends - so Overview
-                    // spent the whole dissolve showing the "setup isn't
-                    // finished" banner for the setup that had just finished,
-                    // then dropped it as the veil landed.
-                    self.health = system::startup_health();
-                    // Setup's whole job is done, so it dissolves rather than
-                    // waiting to be dismissed - after the beat its closing line
-                    // needs to be read. Negative, so the screen stands still
-                    // for `HOLD` and then runs the usual outro.
-                    self.fading = Some(-setup::HOLD);
-                }
+                return self.setup_usable();
             }
             Message::InstallChecked(health) => self.health = health,
             Message::KeyboardGranted(result) => {
@@ -317,37 +319,8 @@ impl Console {
                 self.service_error = result.err();
                 return Task::perform(async { system::health() }, Message::InstallChecked);
             }
-            Message::TypingKey(value) => {
-                self.typing_key = value;
-                self.key_error = None;
-            }
-            Message::SaveKey => match openrouter::validate(&self.typing_key) {
-                Ok(key) => {
-                    self.settings.openrouter_key = Some(key);
-                    self.typing_key.clear();
-                    self.key_error = None;
-                    self.key_test = None;
-                    // Saving a credential and finding out whether it works are
-                    // one intention, so the save starts the check itself.
-                    return Task::batch([self.persist(), Task::done(Message::TestKey)]);
-                }
-                Err(err) => self.key_error = Some(err),
-            },
-            Message::ClearKey => {
-                self.settings.openrouter_key = None;
-                self.typing_key.clear();
-                self.key_error = None;
-                self.key_test = None;
-                // A level that needs a key it no longer has would keep being
-                // selected while silently pasting the raw transcript, so the
-                // level comes down with the key rather than being left to fail.
-                if self.settings.cleanup.needs_key() {
-                    self.settings.cleanup = crate::settings::Cleanup::None;
-                }
-                return self.persist();
-            }
             Message::TestKey => {
-                if self.testing_key || self.settings.openrouter_key.is_none() {
+                if self.testing_key || !self.settings.cleanup_configured {
                     return Task::none();
                 }
                 self.testing_key = true;
@@ -432,13 +405,19 @@ impl Console {
                 // file is what this window shows, and it is the thing that
                 // outlives the daemon.
                 if self.daemon.words != before {
-                    return self.refresh_history();
+                    return Task::batch([self.refresh_history(), self.setup_usable()]);
                 }
+                return self.setup_usable();
             }
-            Message::Copy(index) => {
+            Message::Copy(id) => {
                 self.close_entry_menu();
-                if let Some(entry) = self.entries.get(index) {
-                    let text = entry.shown(self.restyles.get(&entry.at)).1.to_owned();
+                if let Some((index, entry)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| entry.id == id)
+                {
+                    let text = entry.shown().1.to_owned();
                     self.copied = Some((index, std::time::Instant::now()));
                     return iced::clipboard::write(text);
                 }
@@ -453,41 +432,29 @@ impl Console {
                 };
             }
             Message::CloseEntryMenu => self.close_entry_menu(),
-            Message::ShowAs(index, level) => {
+            Message::ShowAs(id, level) => {
                 self.close_entry_menu();
-                let Some(entry) = self.entries.get(index) else {
+                let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
                     return Task::none();
                 };
-                let now = std::time::Instant::now();
-                let restyle = self.restyles.entry(entry.at).or_default();
-                match level {
-                    Some(level) if entry.text_at(level, Some(restyle)).is_none() => {
-                        if restyle.writing.is_none() {
-                            restyle.writing = Some(level);
-                            restyle.failed = None;
-                            let (at, raw) = (entry.at, entry.raw.clone());
-                            return Task::perform(
-                                async move { history::rewrite(&raw, level) },
-                                move |result| Message::Restyled(at, level, result),
-                            );
-                        }
-                    }
-                    _ => restyle.show(level, now),
+                if let Some(request) = entry.select(level) {
+                    let raw = entry.raw.clone();
+                    let level = request.level;
+                    return Task::perform(
+                        async move { history::rewrite(&raw, level) },
+                        move |result| Message::Restyled(request.clone(), result),
+                    );
                 }
             }
-            Message::Restyled(at, level, result) => {
-                let restyle = self.restyles.entry(at).or_default();
-                match result {
-                    Ok(text) => restyle.wrote(level, text, std::time::Instant::now()),
-                    Err(why) => {
-                        restyle.writing = None;
-                        restyle.failed = Some((level, why));
-                    }
+            Message::Restyled(request, result) => {
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == request.id) {
+                    entry.finish(&request, result);
                 }
             }
             Message::Daemon(daemon::Event::Disconnected) => {
                 if believe_disconnect(self.daemon.activity) {
                     self.daemon = daemon::State::default();
+                    return self.setup_usable();
                 }
             }
             Message::TypingTerm(text) => {
@@ -580,12 +547,14 @@ impl Console {
                         self.service_error = None;
                         if verb == "stop" {
                             self.daemon = daemon::State::default();
+                            return self.setup_usable();
                         }
                     }
                     Err(err) => {
                         self.service_error = Some(err);
                         if verb == "start" {
                             self.daemon = daemon::State::default();
+                            return self.setup_usable();
                         }
                     }
                 }

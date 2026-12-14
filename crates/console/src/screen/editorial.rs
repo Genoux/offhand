@@ -1,6 +1,6 @@
 use crate::theme::{BANNER_CORNER, BG, BODY, MICRO};
 use crate::Message;
-use iced::widget::{canvas, column, container, image, stack, text, text_input, Space};
+use iced::widget::{column, container, image, row, stack, svg, text, text_input, Space, Svg};
 use iced::{Background, Border, Color, Element, Fill, Font, Task};
 
 #[derive(Clone, Copy)]
@@ -29,9 +29,9 @@ pub(super) fn banner(
     let height = if compact {
         180.0
     } else if wide {
-        250.0
+        222.0
     } else {
-        280.0
+        232.0
     };
     let photograph = image(banner_image(photo));
     let photograph = match photo {
@@ -39,8 +39,8 @@ pub(super) fn banner(
         Photo::Portrait => photograph.crop(iced::Rectangle {
             x: 0,
             y: 0,
-            width: 1600,
-            height: 700,
+            width: if wide { 1140 } else { 1000 },
+            height: 610,
         }),
     };
     let photograph = photograph
@@ -66,13 +66,7 @@ pub(super) fn banner(
         column![
             text(title.into())
                 .font(Font::with_name("Noto Serif Display"))
-                .size(if compact {
-                    28
-                } else if wide {
-                    36
-                } else {
-                    32
-                })
+                .size(if wide { 36 } else { 32 })
                 .line_height(1.12)
                 .color(Color::from_rgb8(245, 242, 232)),
             Space::new().height(14),
@@ -87,10 +81,18 @@ pub(super) fn banner(
     .width(Fill)
     .height(height)
     .align_y(iced::Center);
-    let corners = canvas::Canvas::new(BannerCorners)
-        .width(Fill)
-        .height(height);
-    stack![photograph, shade, corners, introduction].into()
+    let corners = banner_corners(height);
+    // iced only clips layers above the first one. Give the photograph a
+    // bounded layer so Cover cannot spill over the heading on software renderers.
+    stack![
+        Space::new().width(Fill).height(height),
+        photograph,
+        shade,
+        corners,
+        introduction
+    ]
+    .clip(true)
+    .into()
 }
 
 pub(super) fn summary_banner(
@@ -104,9 +106,7 @@ pub(super) fn summary_banner(
         .width(Fill)
         .height(height)
         .content_fit(iced::ContentFit::Cover);
-    let corners = canvas::Canvas::new(BannerCorners)
-        .width(Fill)
-        .height(height);
+    let corners = banner_corners(height);
     let shade = container(Space::new().width(Fill).height(Fill))
         .width(Fill)
         .height(height)
@@ -139,7 +139,15 @@ pub(super) fn summary_banner(
     .height(height)
     .width(Fill)
     .align_y(iced::Center);
-    stack![photograph, shade, corners, copy].into()
+    stack![
+        Space::new().width(Fill).height(height),
+        photograph,
+        shade,
+        corners,
+        copy
+    ]
+    .clip(true)
+    .into()
 }
 
 pub(super) fn input_style(
@@ -149,11 +157,11 @@ pub(super) fn input_style(
 ) -> text_input::Style {
     use crate::theme::*;
     text_input::Style {
-        background: Background::Color(mix(BG, RAISED, 0.7 + amount * 0.3)),
+        background: Background::Color(mix(BG, RAISED, 0.24 * amount)),
         border: Border {
             radius: RADIUS.into(),
             width: HAIRLINE,
-            color: mix(mix(BG, EDGE, 0.35), mix(EDGE, FG, 0.16), amount),
+            color: mix(EDGE, FG, 0.20 * amount),
         },
         icon: MUTED,
         placeholder: MUTED,
@@ -185,46 +193,33 @@ fn banner_image(photo: Photo) -> image::Handle {
     }
 }
 
-struct BannerCorners;
+fn banner_corners(height: f32) -> Element<'static, Message> {
+    use std::sync::LazyLock;
 
-impl canvas::Program<Message> for BannerCorners {
-    type State = canvas::Cache;
-
-    fn draw(
-        &self,
-        cache: &canvas::Cache,
-        renderer: &iced::Renderer,
-        _: &iced::Theme,
-        bounds: iced::Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let geometry = cache.draw(renderer, bounds.size(), |frame| {
-            let radius = BANNER_CORNER
-                .min(bounds.width / 2.0)
-                .min(bounds.height / 2.0);
-            for (x, y, dx, dy) in [
-                (0.0, 0.0, 1.0, 1.0),
-                (bounds.width, 0.0, -1.0, 1.0),
-                (bounds.width, bounds.height, -1.0, -1.0),
-                (0.0, bounds.height, 1.0, -1.0),
-            ] {
-                let point = |u, v| iced::Point::new(x + dx * u, y + dy * v);
-                let path = canvas::Path::new(|builder| {
-                    builder.move_to(point(-1.0, -1.0));
-                    builder.line_to(point(radius, -1.0));
-                    builder.line_to(point(radius, 0.0));
-                    for step in 0..=64 {
-                        let angle = step as f32 / 64.0 * std::f32::consts::FRAC_PI_2;
-                        let u = radius * (1.0 - angle.sin().max(0.0).sqrt());
-                        let v = radius * (1.0 - angle.cos().max(0.0).sqrt());
-                        builder.line_to(point(u, v));
-                    }
-                    builder.line_to(point(-1.0, radius));
-                    builder.close();
-                });
-                frame.fill(&path, BG);
-            }
-        });
-        vec![geometry]
-    }
+    // The software renderer dropped three corners of a full-width canvas.
+    static CORNERS: LazyLock<[svg::Handle; 4]> = LazyLock::new(|| {
+        [0, 90, 270, 180].map(|angle| {
+            svg::Handle::from_memory(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+                    <path transform="rotate({angle} 12 12)" d="M0 0H24C4 0 0 4 0 24Z"/>
+                </svg>"#
+                )
+                .into_bytes(),
+            )
+        })
+    });
+    let [tl, tr, bl, br] = CORNERS.clone().map(|handle| {
+        Svg::new(handle)
+            .width(BANNER_CORNER)
+            .height(BANNER_CORNER)
+            .style(|_, _| svg::Style { color: Some(BG) })
+    });
+    column![
+        row![tl, Space::new().width(Fill), tr],
+        Space::new().height(Fill),
+        row![bl, Space::new().width(Fill), br]
+    ]
+    .height(height)
+    .into()
 }

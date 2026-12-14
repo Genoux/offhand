@@ -17,47 +17,35 @@ use iced::{Color, Font};
 // name rather than a vendored file because it is not ours to ship; where it
 // is missing, iced falls back to the system sans on its own.
 pub(crate) const UI_FONT: Font = Font::with_name("SF Pro Text");
-
-// Every grey here leans a little cool and none of them lean far. The lean used
-// to be twice this: `MUTED` and `FAINT` sat 16 and 17 points of blue above their
-// own red, and since those two paint every label and every description in the
-// product - over grounds leaning the same way underneath them - the whole window
-// read blue rather than dark. Halved by holding the green channel and walking
-// red up as blue came down, which is why none of the contrast work recorded
-// below moved: green carries 71% of luminance, so the ratios shifted by at most
-// 0.02. A new grey belongs at b-r of 8 or under, and a neutral one is fine.
+pub(crate) const SEMIBOLD: Font = Font {
+    weight: iced::font::Weight::Semibold,
+    ..UI_FONT
+};
 
 pub(crate) const BG: Color = Color {
     r: 0.043,
     g: 0.043,
     b: 0.051,
     a: 1.0,
-}; // #0B0B0D
+};
 pub(crate) const FG: Color = Color {
-    r: 0.925,
+    r: 0.929,
     g: 0.929,
     b: 0.937,
     a: 1.0,
-}; // #ECEDEF
-/// Secondary text: labels, captions, the second line of a tile. Lifted from
-/// #7C828C, which sat at 4.4:1 on a card and so failed the same contrast bar
-/// the body text clears comfortably. Quiet is a job for weight and size here,
-/// not for a grey that has to be squinted at.
+};
 pub(crate) const MUTED: Color = Color {
-    r: 0.549,
-    g: 0.565,
-    b: 0.580,
+    r: 0.667,
+    g: 0.667,
+    b: 0.690,
     a: 1.0,
-}; // #8C9094
-/// The quietest text in the product - 11px meta: timestamps, month names, the
-/// label half of a label/value pair. Also lifted, from #4E545C at 2.2:1, which
-/// is decoration rather than text at that size.
+};
 pub(crate) const FAINT: Color = Color {
-    r: 0.431,
-    g: 0.451,
-    b: 0.463,
+    r: 0.565,
+    g: 0.565,
+    b: 0.592,
     a: 1.0,
-}; // #6E7376
+};
 pub(crate) const LINE: Color = Color {
     r: 0.114,
     g: 0.118,
@@ -75,16 +63,6 @@ pub(crate) const RAISED: Color = Color {
     b: 0.098,
     a: 1.0,
 }; // #161719
-/// What a rail item sits on when it is the current section. `RAISED` was doing
-/// this job too, and at card weight against the same ground the selected item
-/// was nearly invisible - a rail should stay quiet, but quiet still has to be
-/// legible.
-pub(crate) const RAIL_ON: Color = Color {
-    r: 0.153,
-    g: 0.157,
-    b: 0.169,
-    a: 1.0,
-}; // #27282B
 /// Any line drawn *on* a card - its border, and any rule inside it.
 ///
 /// `LINE` is a page-ground colour and is one value off `RAISED`: a hairline in
@@ -145,16 +123,20 @@ pub(crate) const ON_ACCENT: Color = Color {
     a: 1.0,
 };
 
-/// The corner every control in the window is cut to. One value, because a page
-/// carrying two radii reads as a page assembled out of two kits.
-pub(crate) const RADIUS: f32 = 6.0;
+pub(crate) fn wayland_blur(wayland: bool, desktop: &str) -> bool {
+    wayland
+        && desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("Hyprland") || name.eq_ignore_ascii_case("KDE"))
+}
 
-/// The corner a card is cut to - the cleanup levels, the Overview's banner.
-/// Two steps larger than a control's, and deliberately so: a card is a surface
-/// and a control is a target, and the radius is most of what says which one you
-/// are looking at. Two values in the whole window, both named here, rather than
-/// the seven that were typed out across five files.
-pub(crate) const CARD_RADIUS: f32 = 8.0;
+pub(crate) fn window_background(glass: bool) -> Color {
+    dissolve(BG, if glass { 0.91 } else { 1.0 })
+}
+
+pub(crate) const RADIUS: f32 = 8.0;
+
+pub(crate) const CARD_RADIUS: f32 = 12.0;
 pub(crate) const BANNER_CORNER: f32 = 24.0;
 
 /// Every border here is a hairline. Nothing is outlined heavier than this:
@@ -162,10 +144,9 @@ pub(crate) const BANNER_CORNER: f32 = 24.0;
 /// which had to be lowered for exactly that reason.
 pub(crate) const HAIRLINE: f32 = 1.0;
 
-/// Inside anything clickable: a button, a dropdown. Shared so a dropdown
-/// sitting two rows from a button is the same height as it without either
-/// having been measured against the other by eye.
-pub(crate) const CONTROL_PAD: [f32; 2] = [7.0, 14.0];
+pub(crate) const CONTROL_HEIGHT: f32 = 32.0;
+pub(crate) const ICON_SIZE: f32 = 18.0;
+pub(crate) const ICON_BUTTON: f32 = 28.0;
 
 /// The type scale. Five steps, because eleven sizes spread over 4px - which is
 /// what this crate had - is not a hierarchy, it is noise: nothing reads as
@@ -179,20 +160,13 @@ pub(crate) const LABEL: f32 = 13.0;
 pub(crate) const BODY: f32 = 14.0;
 pub(crate) const HEAD: f32 = 16.0;
 pub(crate) const DISPLAY: f32 = 20.0;
-pub(crate) const TITLE: f32 = 22.0;
+pub(crate) const TITLE: f32 = 24.0;
 
 /// The text inside a control. One size, so a row's button and a row's dropdown
 /// do not read as two different weights of the same decision.
-pub(crate) const CONTROL_TEXT: f32 = BODY;
+pub(crate) const CONTROL_TEXT: f32 = LABEL;
 
-pub(crate) const RAIL_WIDTH: f32 = 176.0;
-
-/// macOS draws the window buttons over the content (`fullsize_content_view`),
-/// so there the rail's title shares their row, as Finder and Notes do: the
-/// height of the unified title bar (`titlebar.rs`), starting this far from
-/// the window's left edge.
 pub(crate) const TITLE_BAR_HEIGHT: f32 = 52.0;
-pub(crate) const TITLE_AFTER_BUTTONS: f32 = 90.0;
 
 /// How far back the Overview keeps daily counts. Not the number of weeks on
 /// screen: the calendar draws as many weeks as the pane is wide, so this is
@@ -215,9 +189,7 @@ pub(crate) const WEEKDAY_GUTTER: f32 = 28.0;
 /// reads as a page of cards that were placed one at a time.
 pub(crate) const GAP: f32 = 12.0;
 
-/// How much room a scrolling list keeps at each end, inside the viewport so
-/// that it scrolls with the content rather than being clipped away with it.
-pub(crate) const SCROLL_PAD: f32 = 18.0;
+pub(crate) const HEADER_GAP: f32 = 24.0;
 /// Where the first thing on a page sits. Padding inside the scroll, so it
 /// is room above the heading and below the last row - it moves with them,
 /// and at either end of the page there is still air.
@@ -240,24 +212,11 @@ pub(crate) const ENTRY_INSET: f32 = 12.0;
 /// belongs to the label above it, and three rows that each guessed at that gap
 /// are three rows that eventually disagree.
 pub(crate) const LABEL_GAP: f32 = 4.0;
-/// Top and bottom padding for one row in a settings list, on both sides of
-/// every hairline between them. Anything else that borders a hairline - the
-/// footer's, for one - uses this too, so a divider always has the same air
-/// whichever two things it happens to be sitting between.
-pub(crate) const ROW_PAD: f32 = 16.0;
-
-/// Air above a group's label on a page that edits more than one thing. Wider
-/// than the gap between two rows, because that is the whole job: the eye has to
-/// see where one group ends and the next begins without a rule to tell it.
-pub(crate) const GROUP_PAD: f32 = 26.0;
-
-/// Between a group's label and the first row under it.
+pub(crate) const ROW_PAD: f32 = 8.0;
+pub(crate) const GROUP_PAD: f32 = 24.0;
 pub(crate) const GROUP_GAP: f32 = 6.0;
 
 pub(crate) const FADE: u64 = 200;
-/// How long a copied row keeps its paper lit before the icon goes back to
-/// waiting for a hover. Long enough to be read, short enough that it is never
-/// still saying it by the time you look again.
 pub(crate) const COPIED: u64 = 1600;
 
 pub(crate) fn ease_out(t: f32) -> f32 {
@@ -306,5 +265,32 @@ pub(crate) fn dissolve(colour: Color, t: f32) -> Color {
     Color {
         a: colour.a * t.clamp(0.0, 1.0),
         ..colour
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_requires_a_known_wayland_desktop_on_linux() {
+        assert!(wayland_blur(true, "Hyprland"));
+        assert!(wayland_blur(true, "KDE:Plasma"));
+        assert!(!wayland_blur(false, "KDE"));
+        assert!(!wayland_blur(true, ""));
+        assert!(!wayland_blur(true, "unknown"));
+    }
+
+    #[test]
+    fn glass_keeps_secondary_text_readable_over_white() {
+        let bg = window_background(true);
+        let over_white = mix(Color::WHITE, bg, bg.a);
+        let luminance = |c: Color| {
+            let linear = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        assert!(bg.a < 1.0);
+        assert!((luminance(FAINT) + 0.05) / (luminance(over_white) + 0.05) >= 4.5);
+        assert_eq!(window_background(false), BG);
     }
 }

@@ -6,55 +6,49 @@ impl Console {
     pub(super) fn style_section(&self) -> Element<'_, Message> {
         responsive(move |size| {
             let width = size.width - CONTENT_RIGHT;
-            let wide = width >= 650.0;
+            let wide = width >= 752.0;
+            let choices = settings::Cleanup::ALL.map(|level| self.cleanup_card(level, wide));
             let cards: Element<'_, Message> = if wide {
-                settings::Cleanup::ALL
-                    .into_iter()
-                    .fold(row![], |cards, level| {
-                        cards.push(self.cleanup_card(level, 240.0))
-                    })
-                    .spacing(GAP)
-                    .into()
+                row(choices).spacing(GAP).into()
             } else {
-                settings::Cleanup::ALL
-                    .into_iter()
-                    .fold(column![], |cards, level| {
-                        cards.push(self.cleanup_card(level, 236.0))
-                    })
-                    .spacing(GAP)
-                    .into()
+                column(choices).spacing(GAP).into()
             };
 
             let banner = super::editorial::banner(
                 "A little polish.\nStill your voice.",
-                "Keep every word as spoken, tidy up the stumbles, or turn it into a prompt.",
+                "Keep your words as spoken, smooth out stumbles, or turn them into a prompt.",
                 wide,
                 false,
                 super::editorial::Photo::Woodland,
             );
 
+            let notice = text(if !self.settings.cleanup_configured {
+                "Cleanup is unavailable. Dictation still works on this device."
+            } else {
+                "Polish and Prompt send text and vocabulary to OpenAI via OpenRouter. Audio stays on this device."
+            })
+            .size(MICRO)
+            .color(MUTED);
+            let comparison = if wide && self.settings.cleanup_configured {
+                column![cards, notice]
+            } else {
+                column![notice, cards]
+            };
             scroll(column![
-                heading("Style", ""),
+                heading("Style"),
+                Space::new().height(theme::HEADER_GAP),
                 banner,
                 Space::new().height(24),
-                cards,
-                Space::new().height(20),
-                text(if self.settings.openrouter_key.is_none() {
-                    "No key saved. Dictation works without cleanup until you add one in Settings."
-                } else {
-                    "The same thought, with a different amount of polish."
-                })
-                .size(MICRO)
-                .color(MUTED),
+                comparison.spacing(18),
             ])
         })
         .into()
     }
 
-    fn cleanup_card(&self, level: settings::Cleanup, height: f32) -> Element<'_, Message> {
+    fn cleanup_card(&self, level: settings::Cleanup, wide: bool) -> Element<'_, Message> {
         let (title, blurb) = level.describe();
-        let chosen = self.settings.cleanup == level;
-        let locked = level.needs_key() && self.settings.openrouter_key.is_none();
+        let chosen = self.settings.effective_cleanup() == level;
+        let locked = level.needs_key() && !self.settings.cleanup_configured;
         let selected = self.cleanup_selection[level as usize].value(self.now);
         // A card that cannot be picked must not light up under the pointer:
         // the glow is the only thing on it that claims it is pressable.
@@ -63,34 +57,13 @@ impl Console {
         } else {
             self.cleanup_hover[level as usize].value(self.now)
         };
-        let surface = mix(
-            mix(mix(BG, theme::RAISED, 0.6), ACCENT, 0.035 * selected),
-            FG,
-            warmth * 0.025,
-        );
+        let base = BG;
+        let surface = mix(base, ACCENT, 0.026 * selected + 0.014 * warmth);
         let tone = mix(MUTED, ACCENT, selected);
-        let indicator = container(container(Space::new().width(6).height(6)).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(iced::Color {
-                    a: selected,
-                    ..tone
-                })),
-                border: Border {
-                    radius: 3.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .center(16)
-        .style(move |_| container::Style {
-            border: Border {
-                radius: 8.0.into(),
-                width: HAIRLINE,
-                color: tone,
-            },
-            ..Default::default()
-        });
+        // A fixed height clips the last line when a fallback font wraps earlier.
+        let min_lines = |lines: f32, size: f32| {
+            Space::new().height(if wide { lines * size * 1.5 } else { 0.0 })
+        };
 
         let body = column![
             row![
@@ -100,45 +73,48 @@ impl Console {
                 Space::new().width(10),
                 experimental_tag(level.experimental()),
                 Space::new().width(Fill),
-                indicator,
+                selection_mark(selected, warmth, locked),
             ]
             .align_y(iced::Center),
-            Space::new().height(10),
-            container(text(blurb).size(MICRO).line_height(1.5).color(MUTED)).height(60),
+            Space::new().height(8),
+            row![
+                min_lines(2.0, LABEL),
+                text(blurb).size(LABEL).line_height(1.5).color(MUTED),
+            ],
             Space::new().height(16),
-            text("“")
-                .size(32)
-                .line_height(0.8)
-                .color(mix(MUTED, ACCENT, selected * 0.5)),
-            Space::new().height(6),
-            // The example is what this level would write. A locked one has
-            // written nothing, so the slot says why instead of promising it.
-            text(if locked {
-                "Needs an OpenRouter key."
-            } else {
-                level.example()
-            })
-            .size(BODY)
-            .line_height(1.5)
-            .color(if locked { MUTED } else { FG }),
+            text(if locked { "" } else { "“" })
+                .font(iced::Font::with_name("Noto Serif Display"))
+                .size(36)
+                .line_height(0.55)
+                .color(tone),
+            row![
+                min_lines(5.0, BODY),
+                text(if locked {
+                    "Unavailable on this device."
+                } else {
+                    level.example()
+                })
+                .size(BODY)
+                .line_height(1.5)
+                .color(if locked { MUTED } else { FG }),
+            ],
         ];
 
         iced::widget::mouse_area(
-            button(container(body).padding(20).width(Fill).height(height))
+            button(container(body).padding(20).width(Fill))
                 .padding(0)
                 .width(Fill)
                 .on_press_maybe((!chosen && !locked).then_some(Message::SetCleanup(level)))
                 .style(move |_, status| button::Style {
-                    background: Some(Background::Color(
-                        if chosen || status == button::Status::Pressed {
-                            mix(mix(BG, theme::RAISED, 0.6), ACCENT, 0.035)
-                        } else {
-                            surface
-                        },
-                    )),
+                    background: Some(Background::Color(if status == button::Status::Pressed {
+                        mix(base, ACCENT, 0.035)
+                    } else {
+                        surface
+                    })),
                     border: Border {
                         radius: CARD_RADIUS.into(),
-                        ..Default::default()
+                        width: HAIRLINE,
+                        color: mix(theme::LINE, ACCENT, 0.11 * selected + 0.05 * warmth),
                     },
                     ..Default::default()
                 }),
@@ -149,22 +125,28 @@ impl Console {
     }
 }
 
-/// Marks a level that is still being tried out. Always laid out, empty when
-/// the level is settled, so the titles beside it sit at the same height on
-/// every card.
-fn experimental_tag(shown: bool) -> Element<'static, Message> {
-    if !shown {
-        return Space::new().into();
-    }
-    container(text("Experimental").size(MICRO).color(ACCENT))
-        .padding([2, 8])
-        .style(|_| container::Style {
+fn selection_mark(selected: f32, warmth: f32, locked: bool) -> Element<'static, Message> {
+    let outline = if locked {
+        theme::EDGE
+    } else {
+        mix(FAINT, ACCENT, selected + 0.5 * warmth)
+    };
+    container(Space::new())
+        .center(16)
+        .style(move |_| container::Style {
             border: Border {
                 radius: 8.0.into(),
-                width: HAIRLINE,
-                color: mix(BG, ACCENT, 0.5),
+                width: HAIRLINE + 4.0 * selected,
+                color: outline,
             },
             ..Default::default()
         })
         .into()
+}
+
+fn experimental_tag(shown: bool) -> Element<'static, Message> {
+    if !shown {
+        return Space::new().into();
+    }
+    text("Experimental").size(MICRO).color(MUTED).into()
 }

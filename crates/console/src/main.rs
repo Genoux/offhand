@@ -35,17 +35,16 @@ mod vocabulary;
 
 use crate::calendar::{calendar_card, current_streak, longest_streak};
 use crate::card::stat_tile;
-use crate::control::{action_msg, card_rule, pip, toggle, value_slider, vertical_hairline};
+use crate::control::{action_msg, pip, toggle, value_slider};
 use crate::format::{commas, plural, trend};
 use crate::layout::{
-    branded_section_shell, entry_list, entry_row, fact_path, fact_row, group, heading, inert, nav,
-    page_shell, scroll, scroll_inset, setting, RowView,
+    entry_list, entry_row, fact_path, fact_row, group, heading, inert, nav, scroll, scroll_inset,
+    setting, RowView,
 };
 use crate::theme::{
     mix, progress, ACCENT, BG, BODY, CALENDAR_DAYS, CARD_RADIUS, CONTENT_RIGHT, COPIED, DISPLAY,
     ENTRY_INSET, ERR, FADE, FAINT, FG, GAP, HAIRLINE, HEAD, LABEL, LABEL_GAP, MICRO, MUTED, OK,
-    PAGE_TOP, PANE_INSET, RAIL_WIDTH, ROW_PAD, STARTING, TITLE, TITLE_AFTER_BUTTONS,
-    TITLE_BAR_HEIGHT, WARN,
+    PAGE_TOP, PANE_INSET, ROW_PAD, STARTING, TITLE_BAR_HEIGHT, WARN,
 };
 use iced::{Color, Subscription, Task, Theme};
 
@@ -60,6 +59,11 @@ fn main() -> iced::Result {
     ) {
         eprintln!("could not carry over the Flow config and data: {err}");
     }
+    let glass = cfg!(target_os = "macos")
+        || theme::wayland_blur(
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        );
     iced::application(Console::new, Console::update, Console::view)
         .title("Offhand")
         .antialiasing(true)
@@ -69,13 +73,10 @@ fn main() -> iced::Result {
         .subscription(subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1060.0, 694.0),
+            transparent: glass,
+            blur: glass,
             exit_on_close_request: false,
             position: iced::window::Position::Centered,
-            // Not scaled with the opening size, and deliberately: this is not a
-            // matter of taste like the line above it, it is the point below
-            // which the layout stops working - the rail is a fixed 176 and the
-            // pane's insets are fixed either side of it, so the floor is set by
-            // what still fits rather than by how big the window should feel.
             min_size: Some(iced::Size::new(640.0, 460.0)),
             // Without this the Wayland app_id is empty, so compositor window
             // rules, taskbars and .desktop matching have nothing to key on.
@@ -95,21 +96,15 @@ fn main() -> iced::Result {
             },
             ..Default::default()
         })
-        .style(style)
+        .style(move |_, _| iced::theme::Style {
+            background_color: theme::window_background(glass),
+            text_color: FG,
+        })
         .run()
 }
 
-// Named rather than closures: the builder needs these to be general over the
-// borrow, and an inline closure infers a lifetime that is too specific.
 fn theme(_state: &Console) -> Theme {
     Theme::Dark
-}
-
-fn style(_state: &Console, _theme: &Theme) -> iced::theme::Style {
-    iced::theme::Style {
-        background_color: BG,
-        text_color: FG,
-    }
 }
 
 fn subscription(state: &Console) -> Subscription<Message> {
@@ -159,30 +154,26 @@ enum Section {
     Overview,
     History,
     Vocabulary,
-    /// What used to be Models. Both models now arrive with the install, so the
-    /// screen that asked which to fetch has no question left on it - what it
-    /// has instead is the one choice that changes what Offhand writes.
     Style,
-    /// Dictation and Audio merged. Eight rows across two rail sections meant a
-    /// click to discover which one held the switch you wanted; they are labelled
-    /// groups on one page now.
-    ///
-    /// Last but for About, because it is where you go to change something rather
-    /// than where you start - the screens above it are the ones with your words
-    /// on them.
     Settings,
-    About,
+    Support,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
-        Section::Overview,
-        Section::History,
-        Section::Vocabulary,
-        Section::Style,
-        Section::Settings,
-        Section::About,
+    const RAIL: [Self; 5] = [
+        Self::Overview,
+        Self::History,
+        Self::Vocabulary,
+        Self::Style,
+        Self::Settings,
     ];
+
+    fn parent(self) -> Self {
+        match self {
+            Self::Support => Self::Settings,
+            page => page,
+        }
+    }
 
     /// Which section to open on, from `OFFHAND_SECTION`.
     ///
@@ -199,37 +190,30 @@ impl Section {
     }
 
     fn from_label(name: &str) -> Option<Self> {
-        Section::ALL
-            .into_iter()
-            .find(|section| section.label().eq_ignore_ascii_case(name.trim()))
+        match name.trim().to_ascii_lowercase().as_str() {
+            "overview" => Some(Self::Overview),
+            "about" | "support" => Some(Self::Support),
+            label => Self::RAIL
+                .into_iter()
+                .find(|page| page.label().eq_ignore_ascii_case(label)),
+        }
     }
 
-    /// Whether this screen still means something when Offhand cannot run.
-    ///
-    /// Without a key there is no daemon at all - not a daemon doing less - so
-    /// Vocabulary and Style describe behaviour with no process to belong to.
-    ///
-    /// Settings is the exception it did not used to be: it is where the key
-    /// goes, so disabling it would lock the one door out of this state.
-    /// Overview survives because it says what is wrong, and About because a
-    /// version and a path are true whether or not anything is running.
-    ///
-    /// Disabled rather than hidden. A nav that grows items once setup runs is
-    /// a nav that was lying about what the product is. Only a missing or
-    /// damaged speech model gets here - a missing key does not, because
-    /// dictation does not need one.
     fn works_without_models(self) -> bool {
-        matches!(self, Section::Overview | Section::About | Section::Settings)
+        matches!(
+            self,
+            Section::Overview | Section::Support | Section::Settings
+        )
     }
 
     fn label(self) -> &'static str {
         match self {
-            Section::Overview => "Overview",
+            Section::Overview => "Home",
             Section::History => "History",
             Section::Vocabulary => "Vocabulary",
             Section::Style => "Style",
             Section::Settings => "Settings",
-            Section::About => "About",
+            Section::Support => "Support",
         }
     }
 }
@@ -282,19 +266,13 @@ impl Picker {
 
 #[derive(Debug, Clone)]
 enum Message {
-    TypingKey(String),
+    ShowUpdates,
     /// Switch which build runs on the next restart.
     SetChannel(bool),
     ChannelInstalled(Result<(), String>),
     RestartApp,
     AppRestarted(Result<(), String>),
-    SaveKey,
-    /// The Test action next to the key: ask the daemon binary to make a real
-    /// request with the saved key.
     TestKey,
-    ClearKey,
-    /// `None` is `offhand probe` not answering at all - no `offhand` on PATH, or
-    /// past the budget - rather than any of the outcomes it can report.
     KeyTested(Option<openrouter::Outcome>),
     Select(Section),
     BannersAllocated(Vec<Result<iced::advanced::image::Allocation, iced::advanced::image::Error>>),
@@ -322,7 +300,7 @@ enum Message {
     HistoryLoaded(Vec<history::Entry>, Vec<history::Day>),
     Duck(u32),
     OpenConfig,
-    /// Reveal a path in the file manager. About's config and history rows.
+    /// Reveal a support file in the file manager.
     OpenPath(std::path::PathBuf),
     /// systemctl --user <verb> offhand.service
     Service(&'static str),
@@ -351,18 +329,16 @@ enum Message {
     /// offer copy without those being permanent chrome.
     HoverEntry(Option<usize>),
     /// Put one transcript, in the version on screen, on the clipboard.
-    Copy(usize),
+    Copy(history::Id),
     /// Open or close one transcript's menu.
     EntryMenu(usize),
     /// A click outside the open menu, or Escape.
     CloseEntryMenu,
     /// Show one transcript at a level, asking for it if it was never written;
-    /// `None` is the pasted text.
-    ShowAs(usize, Option<settings::Cleanup>),
-    /// `offhand refine` answered for the entry recorded at this time.
-    Restyled(u64, settings::Cleanup, Result<String, String>),
-    /// The Overview banner's action: the setup/repair screen for a model
-    /// fault, the keyboard grant when access is missing, Settings otherwise.
+    /// `None` is the saved text.
+    ShowAs(history::Id, Option<settings::Cleanup>),
+    Restyled(std::sync::Arc<history::Rewrite>, Result<String, String>),
+    /// The Home banner offers repair or keyboard access.
     BeginSetup,
     /// The udev rule went in and the daemon restarted, or why not.
     KeyboardGranted(Result<(), String>),
@@ -439,9 +415,6 @@ struct Console {
     copied: Option<(usize, std::time::Instant)>,
     /// The transcript whose menu is open or fading out, by index.
     entry_menu: Option<(usize, Picker)>,
-    /// Entries seen at another level, by the time they were recorded: an
-    /// index would point at a different entry once a new dictation arrives.
-    restyles: std::collections::HashMap<u64, history::Restyle>,
     /// Per-day rollup for the Overview's calendar and week numbers, oldest
     /// day first.
     days: Vec<history::Day>,
@@ -473,19 +446,9 @@ struct Console {
     typing: String,
     term_query: String,
     term_error: Option<String>,
-    /// What is in the OpenRouter key box right now, which is not yet what is
-    /// saved. Typed keys are persisted on Enter, not per keystroke: a
-    /// half-pasted credential written to disk is a config file that fails
-    /// authentication until the paste finishes.
-    typing_key: String,
-    /// Why the last Save was refused, shown in place of the hint under the
-    /// field until the next keystroke or a save that succeeds.
-    key_error: Option<String>,
     /// True while a Test request is in flight, so a second click cannot start
     /// another one on top of it.
     testing_key: bool,
-    /// The last Test result, cleared on every new save - a verdict about the
-    /// key that was saved when it ran, not about whatever replaces it.
     key_test: Option<openrouter::Outcome>,
     /// Which build the `offhand` symlink points at, read at launch. The link is
     /// the source of truth; this is only what the switch renders.
@@ -500,7 +463,7 @@ struct Console {
     chord_error: Option<String>,
 
     now: std::time::Instant,
-    nav_motion: [motion::Transition; 6],
+    nav_motion: [motion::Transition; Section::RAIL.len()],
     cleanup_selection: [motion::Transition; settings::Cleanup::ALL.len()],
     cleanup_hover: [motion::Transition; settings::Cleanup::ALL.len()],
     entry_motion: std::collections::HashMap<usize, motion::Transition>,
@@ -513,19 +476,14 @@ impl Console {
         let entries = history::recent();
 
         let settings = settings::Settings::load();
-        // A machine whose speech model is missing or damaged cannot dictate,
-        // and one with no key cannot refine; either sends a fresh launch
-        // straight into `BeginSetup`, which resolves to whichever applies. The
-        // model faults block the console outright, the missing key does not -
-        // see `InstallProblem::blocks`.
-        //
-        // Asked once here rather than twice: a directory check alone called a
-        // truncated file healthy, which left the fault to a banner the user
-        // could dismiss on an Offhand that could not transcribe.
         let health = system::startup_health();
-        let first_run = model_is_broken(health) || settings.openrouter_key.is_none();
+        let first_run = model_is_broken(health);
         let cleanup_selection = settings::Cleanup::ALL.map(|level| {
-            motion::Transition::new(if settings.cleanup == level { 1.0 } else { 0.0 })
+            motion::Transition::new(if settings.effective_cleanup() == level {
+                1.0
+            } else {
+                0.0
+            })
         });
 
         (
@@ -553,10 +511,9 @@ impl Console {
                 entries,
                 copied: None,
                 entry_menu: None,
-                restyles: std::collections::HashMap::new(),
                 days: history::daily(CALENDAR_DAYS),
                 // Already checking, because it is: the check goes out with
-                // this window. Left at Unknown, About would read "not checked
+                // this window. Left at Unknown, Settings would read "not checked
                 // yet" while a check was in flight and its button would fire a
                 // second one.
                 update: update::Status::Checking,
@@ -572,8 +529,6 @@ impl Console {
                 typing: String::new(),
                 term_query: String::new(),
                 term_error: None,
-                typing_key: String::new(),
-                key_error: None,
                 testing_key: false,
                 key_test: None,
                 channel: system::channel(),
@@ -583,7 +538,7 @@ impl Console {
                 cancel_capture: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 chord_error: None,
                 now: std::time::Instant::now(),
-                nav_motion: Section::ALL.map(|_| motion::Transition::new(0.0)),
+                nav_motion: Section::RAIL.map(|_| motion::Transition::new(0.0)),
                 cleanup_selection,
                 cleanup_hover: settings::Cleanup::ALL.map(|_| motion::Transition::new(0.0)),
                 entry_motion: std::collections::HashMap::new(),
@@ -614,11 +569,6 @@ impl Console {
                 // service whenever the window opens, even if dictation cannot
                 // start or the user has chosen to leave it stopped.
                 Task::perform(async { system::start_tray() }, Message::TrayStarted),
-                // Whether the saved key still works, asked on open rather than
-                // only after a save: "Active" has to survive a restart or it
-                // is reporting this session's actions, not the key's state.
-                // Costs one small refining request per window, which is the
-                // price of the answer being current instead of remembered.
                 Task::done(Message::TestKey),
                 // Whether there is a newer Offhand, asked without being asked.
                 // A release nobody knows about is a release nobody installs,
@@ -627,7 +577,7 @@ impl Console {
                 // its notes, so opening the window is enough to hear about it.
                 //
                 // Quiet when it goes wrong: a check that fails says so on the
-                // About screen and nowhere else, so a laptop with no network
+                // Settings screen, so a laptop with no network
                 // opens on exactly the window it opened on before.
                 Task::perform(async { update::latest() }, Message::UpdateChecked),
             ]),
@@ -646,6 +596,7 @@ impl Console {
             "push_to_talk" => self.settings.push_to_talk,
             "sound" => self.settings.sound,
             "show_tray" => self.settings.show_tray,
+            "channel" => self.channel == system::Channel::Experimental,
             "autostart" => self.autostart.unwrap_or(false),
             _ => return 1.0,
         };
@@ -682,9 +633,9 @@ impl Console {
                 .entry_menu
                 .is_some_and(|(_, menu)| running(menu.since(), FADE))
             || self
-                .restyles
-                .values()
-                .filter_map(|restyle| restyle.since)
+                .entries
+                .iter()
+                .filter_map(|entry| entry.restyle.since)
                 .any(|since| running(since, FADE))
             || self
                 .toggle_motion
@@ -729,30 +680,6 @@ impl Console {
         )
     }
 
-    fn start_setup_daemon(&mut self) -> Task<Message> {
-        let Some(state) = self.download.as_mut() else {
-            return Task::none();
-        };
-        if state.starting_daemon {
-            return Task::none();
-        }
-
-        state.starting_daemon = true;
-        state.start_error = None;
-        // `restart`, not `start`. Two reasons, and both are the same reason.
-        //
-        // A daemon that was already up started before this model existed, so
-        // it is running without what setup just fetched - `start` on an
-        // active unit does nothing at all, and leaves it that way.
-        //
-        // And because it does nothing, the socket never drops, so the console
-        // never reconnects and never gets the fresh snapshot that would correct
-        // the "Starting…" it just set on itself. It sat there until something
-        // else restarted the daemon. `restart` on an inactive unit simply
-        // starts it, so this is right whether or not one was running.
-        Task::perform(async { system::service("restart") }, Message::SetupStarted)
-    }
-
     /// Spawn `offhand install` once the intro has landed. Hashing during the
     /// fade is what made the motion hitch.
     fn launch_install(&mut self) -> Task<Message> {
@@ -766,41 +693,37 @@ impl Console {
         Task::run(setup::install(), Message::SetupEvent)
     }
 
-    /// The speech model is on disk, so Offhand can dictate: start the daemon.
-    ///
-    /// There is no button for this and nothing to confirm. Called from
-    /// everything that can move setup forward, because what it is waiting on
-    /// last is sometimes only `FLOOR`.
     fn setup_usable(&mut self) -> Task<Message> {
-        let ready = self.showing_setup
-            && self.download.as_ref().is_some_and(|state| {
-                state.finished()
-                    && !state.daemon_started
-                    && !state.starting_daemon
-                    && state.start_error.is_none()
-            });
-
-        if !ready {
+        let Some(state) = self.download.as_mut() else {
+            return Task::none();
+        };
+        if state.phase != setup::Phase::Done || state.starting_daemon || state.start_error.is_some()
+        {
             return Task::none();
         }
 
-        // Nothing came down the wire, so nothing on disk changed and the daemon
-        // is already running the file a restart would hand it. Restarting it
-        // to prove a repair found nothing wrong is a dropped socket and a model
-        // reloaded for no one. It only has to start if it is not running.
-        let repaired_nothing = self.download.as_ref().is_some_and(|state| !state.fetching)
-            && self.daemon.activity != daemon::Activity::Offline;
-
-        if repaired_nothing {
-            if let Some(state) = self.download.as_mut() {
+        // Start as soon as verification succeeds, even if the compositor has
+        // paused frames. Only the fade needs to wait for the ring.
+        if !state.daemon_started {
+            let activity = self.daemon.activity;
+            if !state.fetching && activity != daemon::Activity::Offline {
                 state.daemon_started = true;
+            } else if matches!(
+                activity,
+                daemon::Activity::Listening | daemon::Activity::Working
+            ) {
+                return Task::none();
+            } else {
+                state.starting_daemon = true;
+                // A fresh socket snapshot can arrive before the restart returns.
+                self.daemon.activity = daemon::Activity::Starting;
+                return Task::perform(async { system::service("restart") }, Message::SetupStarted);
             }
-            self.health = system::startup_health();
-            self.fading = Some(-setup::HOLD);
-            return Task::none();
         }
-
-        self.start_setup_daemon()
+        if state.finished() && self.fading.is_none() {
+            self.fading = Some(-setup::HOLD);
+        }
+        Task::none()
     }
 
     /// Setup is over: the window becomes the console it was standing in for.
@@ -820,23 +743,13 @@ impl Console {
         ])
     }
 
-    /// Why the Overview banner is up, if it is.
-    ///
-    /// Two situations, and they read differently. A machine with no speech
-    /// model at all has not finished setting up - that is an invitation. One
-    /// whose model directory exists but lost a file to a wrong length or a
-    /// deletion is broken instead, and saying "setup isn't finished" to
-    /// someone who finished it a month ago is how a real fault gets read as a
-    /// glitch. Missing only a key is a third, milder thing: refining will not
-    /// run, but the recogniser still can, so it stops at a banner rather than
-    /// blocking the whole window.
     fn incomplete(&self) -> bool {
         self.install_problem().is_some_and(InstallProblem::blocks)
     }
 
     fn install_problem(&self) -> Option<InstallProblem> {
-        let model_installed = offhand_paths::speech_model_dir().is_dir();
         if model_is_broken(self.health) {
+            let model_installed = offhand_paths::speech_model_dir().is_dir();
             return Some(if model_installed {
                 InstallProblem::ModelDamaged
             } else {
@@ -848,8 +761,7 @@ impl Console {
         // unfinished setup put "Setup unfinished" over a working product,
         // disabled History, Vocabulary and Style in the nav, and hid the
         // start/stop control. What the key gates is refining, which is said in
-        // the places that actually need it: the Style cards, the vocabulary
-        // header, and the key row itself.
+        // the Style cards, Vocabulary and Support.
         self.health
             .is_some_and(|health| !health.keyboard_granted)
             .then_some(InstallProblem::KeyboardDenied)
@@ -868,10 +780,6 @@ fn believe_disconnect(activity: daemon::Activity) -> bool {
 /// and Ready both read as calm (no accent) - the accent is reserved for the
 /// two states where Offhand is actually doing something with your voice.
 ///
-/// Ready is the one that had to change. "Running" was true of the process and
-/// silent about the only thing that decides whether the hotkey works: every
-/// dictation is an OpenRouter request now, so a daemon that is up with a dead
-/// network or a rejected key is running and useless. The word says which.
 fn activity_label(activity: daemon::Activity, reachable: Option<bool>) -> (&'static str, Color) {
     match activity {
         daemon::Activity::Offline => ("Not running", FAINT),
@@ -879,8 +787,8 @@ fn activity_label(activity: daemon::Activity, reachable: Option<bool>) -> (&'sta
         // Unknown is not a failure and must not be coloured like one: the
         // daemon is up and has simply not had a dictation to send yet.
         daemon::Activity::Ready => match reachable {
-            Some(true) => ("Connected", OK),
-            Some(false) => ("Disconnected", ERR),
+            Some(true) => ("Cleanup connected", OK),
+            Some(false) => ("Cleanup failed", ERR),
             None => ("Running", OK),
         },
         daemon::Activity::Listening => ("Listening", OK),
@@ -906,12 +814,12 @@ fn service_action_label(running: bool) -> &'static str {
 /// for whoever looks closer.
 fn update_state(status: &update::Status) -> (Color, String) {
     match status {
-        update::Status::Unknown => (FAINT, "not checked yet".into()),
-        update::Status::Checking => (MUTED, "checking…".into()),
-        update::Status::Current => (OK, "up to date".into()),
+        update::Status::Unknown => (FAINT, "Not checked yet".into()),
+        update::Status::Checking => (MUTED, "Checking…".into()),
+        update::Status::Current => (OK, "Up to date".into()),
         update::Status::Available(tag) => (ACCENT, format!("{tag} is available")),
         update::Status::Installed(tag) => (OK, format!("{tag} installed - restart Offhand")),
-        update::Status::Failed(why) => (ERR, format!("could not check: {why}")),
+        update::Status::Failed(why) => (ERR, format!("Update check failed. {why}")),
     }
 }
 
@@ -995,6 +903,67 @@ mod tests {
     };
     use crate::daemon;
     use crate::theme::STARTING;
+
+    #[test]
+    fn completed_install_starts_without_frames_and_preserves_a_fast_ready_snapshot() {
+        use super::{setup, Console, Message};
+        use daemon::Activity;
+        let (mut console, _) = Console::new();
+        console.showing_setup = true;
+        console.download = Some(setup::State {
+            spawned: true,
+            ..setup::State::new()
+        });
+        console.daemon.activity = Activity::Listening;
+        for event in [
+            setup::Event::Total(100),
+            setup::Event::Fetching("weights".into()),
+            setup::Event::Finished,
+        ] {
+            let _ = console.update(Message::SetupEvent(event));
+        }
+        assert!(!console.download.as_ref().unwrap().starting_daemon);
+        let _ = console.update(Message::Daemon(daemon::Event::Line(
+            r#"{"activity":"ready"}"#.into(),
+        )));
+        assert!(console.download.as_ref().unwrap().starting_daemon);
+        console.daemon.activity = Activity::Ready;
+        let _ = console.update(Message::SetupStarted(Ok(())));
+        assert_eq!(console.daemon.activity, Activity::Ready);
+        for _ in 0..300 {
+            if !console.moving() {
+                break;
+            }
+            let _ = console.update(Message::Tick(
+                console.now + std::time::Duration::from_millis(40),
+            ));
+        }
+        assert!(!console.showing_setup);
+        assert!(console.download.is_none());
+    }
+
+    #[test]
+    fn retry_after_startup_failure_keeps_verified_files() {
+        use super::{setup, Console, Message};
+        let (mut console, _) = Console::new();
+        console.showing_setup = true;
+        console.download = Some(setup::State {
+            spawned: true,
+            phase: setup::Phase::Done,
+            fetching: true,
+            starting_daemon: true,
+            ..setup::State::new()
+        });
+        let _ = console.update(Message::SetupStarted(Err("no service".into())));
+        assert_eq!(
+            console.download.as_ref().unwrap().failed(),
+            Some("no service")
+        );
+        let _ = console.update(Message::BeginSetup);
+        let state = console.download.as_ref().unwrap();
+        assert!(state.starting_daemon && state.spawned);
+        assert_eq!(state.phase, setup::Phase::Done);
+    }
 
     #[test]
     fn cancelled_capture_cannot_overwrite_a_new_shortcut() {
@@ -1090,8 +1059,20 @@ mod tests {
     /// The lookup reads the nav labels, so renaming a section would otherwise
     /// silently turn OFFHAND_SECTION into "open Overview" with nothing to say so.
     #[test]
+    fn style_has_its_own_rail_item_and_support_belongs_to_settings() {
+        assert_eq!(Section::from_label("about"), Some(Section::Support));
+        assert_eq!(Section::from_label("overview"), Some(Section::Overview));
+        assert!(Section::RAIL.contains(&Section::Style));
+        for page in Section::RAIL {
+            assert_eq!(page.parent(), page);
+        }
+        assert_eq!(Section::Support.parent(), Section::Settings);
+        assert!(!Section::RAIL.contains(&Section::Support));
+    }
+
+    #[test]
     fn every_section_can_be_named() {
-        for section in Section::ALL {
+        for section in Section::RAIL {
             assert_eq!(
                 Section::from_label(section.label()),
                 Some(section),
@@ -1121,18 +1102,15 @@ mod tests {
         assert_eq!(service_action_label(true), "Stop");
     }
 
-    /// "Running" said the process was up. It never said whether a dictation
-    /// could reach anything, which after the move to OpenRouter is the whole
-    /// question.
     #[test]
     fn ready_reports_the_connection_rather_than_the_process() {
         assert_eq!(
             activity_label(daemon::Activity::Ready, Some(true)).0,
-            "Connected"
+            "Cleanup connected"
         );
         assert_eq!(
             activity_label(daemon::Activity::Ready, Some(false)).0,
-            "Disconnected"
+            "Cleanup failed"
         );
         // Nothing has been sent yet, so there is nothing to claim either way.
         assert_eq!(activity_label(daemon::Activity::Ready, None).0, "Running");

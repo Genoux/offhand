@@ -75,18 +75,12 @@ impl Cleanup {
             // A local passthrough: nothing here reaches the cloud editor, so
             // nothing about the transcript changes either - hesitations,
             // stutters and grammar mistakes all ship exactly as spoken.
-            Self::None => (
-                "Off",
-                "Pastes exactly what you said - no editor, no network.",
-            ),
+            Self::None => ("Off", "Keeps the original transcript on this device."),
             Self::Light => (
                 "Polish",
-                "Fixes grammar and punctuation, and removes stumbles. Keeps your wording.",
+                "Removes stumbles and fixes grammar and punctuation.",
             ),
-            Self::Prompt => (
-                "Prompt",
-                "Rewrites what you said as a clear prompt for an AI. Keeps your point, not your wording.",
-            ),
+            Self::Prompt => ("Prompt", "Turns your words into instructions for an AI."),
         }
     }
 
@@ -155,10 +149,7 @@ pub struct Settings {
     /// the system default and is written as no line at all, the same way `gpu`
     /// spells "choose for me".
     pub input_device: Option<String>,
-    /// OpenRouter API key. Absent means Offhand cannot transcribe or refine at
-    /// all, so the daemon reports that rather than starting into a state where
-    /// the hotkey silently does nothing.
-    pub openrouter_key: Option<String>,
+    pub cleanup_configured: bool,
 }
 
 /// The chord a fresh install dictates with, and what Reset puts back.
@@ -189,12 +180,34 @@ impl Default for Settings {
             gpu: None,
             hotkey: DEFAULT_HOTKEY.to_string(),
             input_device: None,
-            openrouter_key: None,
+            cleanup_configured: false,
         }
     }
 }
 
 impl Settings {
+    pub fn shortcut_label(&self) -> String {
+        self.hotkey
+            .split('+')
+            .map(|key| {
+                let mut label = key.to_owned();
+                if let Some(first) = label.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                label
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+
+    pub fn effective_cleanup(&self) -> Cleanup {
+        if self.cleanup_configured {
+            self.cleanup
+        } else {
+            Cleanup::None
+        }
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(config_path())
             .map(|text| Self::parse(&text))
@@ -235,9 +248,7 @@ impl Settings {
                 "input_device" => {
                     settings.input_device = (!value.is_empty()).then(|| value.to_owned())
                 }
-                "openrouter_key" => {
-                    settings.openrouter_key = (!value.is_empty()).then(|| value.to_owned())
-                }
+                "openrouter_key" => settings.cleanup_configured = !value.is_empty(),
                 _ => {}
             }
         }
@@ -262,6 +273,7 @@ impl Settings {
         let wanted: [(&str, Option<String>); 10] = [
             ("push_to_talk", Some(self.push_to_talk.to_string())),
             ("cleanup", Some(self.cleanup.as_str().to_string())),
+            ("refine_model", None),
             // Deleted rather than left alone. The daemon still understands
             // `refine`, and applies keys in file order - so a stale `refine`
             // line sitting below `cleanup` would silently undo the level the
@@ -273,7 +285,6 @@ impl Settings {
             ("gpu", self.gpu.map(|index| index.to_string())),
             ("hotkey", Some(self.hotkey.clone())),
             ("input_device", self.input_device.clone()),
-            ("openrouter_key", self.openrouter_key.clone()),
         ];
 
         let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
@@ -346,6 +357,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saving_drops_legacy_editor_preferences() {
+        let old = "refine_model = google/gemini-3.1-flash-lite\ncleanup = none";
+        let saved = Settings::parse(old).render(old);
+        assert!(!saved.contains("refine_model"));
+        assert_eq!(Settings::parse(&saved).cleanup, Cleanup::None);
+    }
+
+    #[test]
     fn modifier_only_shortcuts_survive_saving() {
         let settings = Settings {
             hotkey: "ctrl+shift".into(),
@@ -402,7 +421,7 @@ mod tests {
             gpu: Some(0),
             hotkey: "ctrl+alt+space".to_string(),
             input_device: Some("alsa_input.usb-Generic_USB_Audio-00.HiFi_5_1__Mic__source".into()),
-            openrouter_key: Some("sk-or-v1-example".into()),
+            cleanup_configured: false,
         };
         assert_eq!(Settings::parse(&settings.render("")), settings);
     }
@@ -452,7 +471,7 @@ mod tests {
         .render(existing);
 
         assert!(
-            !out.contains("refine"),
+            !pairs(&out).iter().any(|(key, _)| key == "refine"),
             "stale refine line survived:\n{out}"
         );
         assert_eq!(Settings::parse(&out).cleanup, Cleanup::None);
@@ -513,26 +532,27 @@ mod tests {
         assert_eq!(Settings::parse(&back).input_device, None);
     }
 
-    /// Clearing the key must take the line out, not write an empty one: the
-    /// daemon reads a bare `openrouter_key =` as no key, but a user who cleared
-    /// it is entitled to a file that no longer mentions their credential.
     #[test]
-    fn clearing_the_openrouter_key_removes_the_line() {
-        let keyed = Settings {
-            openrouter_key: Some("sk-or-v1-example".into()),
-            ..Settings::default()
-        };
-        let out = keyed.render("");
-        assert_eq!(
-            Settings::parse(&out).openrouter_key.as_deref(),
-            Some("sk-or-v1-example")
-        );
+    fn shortcut_label_does_not_change_the_binding() {
+        let settings = Settings::parse("hotkey = super+shift+d");
+        assert_eq!(settings.shortcut_label(), "Super + Shift + D");
+        assert_eq!(settings.hotkey, "super+shift+d");
+    }
 
-        let back = Settings::default().render(&out);
-        assert!(
-            !back.contains("openrouter_key"),
-            "openrouter_key line survived:\n{back}"
+    #[test]
+    fn preferences_do_not_copy_or_overwrite_the_cleanup_credential() {
+        let key = "openrouter_key";
+        let previous = Settings::parse(&format!("{key} = old"));
+        assert_eq!(previous.effective_cleanup(), Cleanup::Light);
+        assert!(!previous.render("").contains(key));
+        let rotated = previous.render(&format!("{key} = replacement"));
+        assert!(rotated
+            .lines()
+            .any(|line| line == format!("{key} = replacement")));
+        assert!(!rotated.contains("= old"));
+        assert_eq!(
+            Settings::parse("cleanup = prompt").effective_cleanup(),
+            Cleanup::None
         );
-        assert_eq!(Settings::parse(&back).openrouter_key, None);
     }
 }

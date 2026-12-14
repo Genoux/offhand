@@ -1,33 +1,9 @@
-//! Everything you can change about how Offhand behaves, on one page.
-//!
-//! Dictation and Audio used to be two rail sections holding four rows each,
-//! which meant a click to find out whether the thing you wanted was on the
-//! other one. They are groups now: the same rows, told apart by a label and
-//! air, all reachable without navigating.
-//!
-//! Grouped by what a setting is about, which is the only thing that survives
-//! being read by somebody who does not already know the app. "Dictation" was
-//! the first attempt at a group name here and it carried nothing: this app only
-//! does dictation, so the label was the product name rather than a topic, and
-//! every row on the page would have qualified for it. GNOME's guidance names
-//! "General" and "Options" as uninformative for exactly that reason. The fix is
-//! to say what the rows have in common, not what the program is called.
-//!
-//! A row's title is the setting. The line under it is only written when the
-//! title cannot carry the whole meaning on its own - which is most often not
-//! the case, and never the place to name a systemd unit or the library doing
-//! the work.
-//!
-//! General leads, as it does on every platform with a settings window, and holds
-//! the app-level rows that belong to no topic - starting with the login item,
-//! which is where macOS files its own.
-
 use crate::card::panel_at;
 use crate::control::{close_btn, option_row};
 use crate::format::clip_tail;
 use crate::theme::dissolve;
 use crate::*;
-use iced::widget::{column, mouse_area, row, stack, text, Space};
+use iced::widget::{column, container, mouse_area, row, stack, text, tooltip, Space};
 use iced::{Element, Length};
 
 /// The dialog's own measure. Wide enough for a full PipeWire description at
@@ -38,25 +14,21 @@ const DIALOG_WIDTH: f32 = 420.0;
 impl Console {
     pub(super) fn preferences_section(&self) -> Element<'_, Message> {
         let body = column![
+            group("Dictation", self.shortcut_rows()),
+            group("Audio", self.microphone_rows()),
             group("General", self.general_rows()),
-            group("Shortcut", self.shortcut_rows()),
-        ];
-        // Every group is on every platform. What differs is underneath: Linux
-        // switches between two builds on disk, and a Mac installs the other
-        // release over its one app.
-        let body = body
-            .push(group("Microphone", self.microphone_rows()))
-            .push(group("OpenRouter", self.openrouter_rows()))
-            .push(group("Build", self.channel_rows()));
-
-        // No subtitle. It was a table of contents for three group headings
-        // already on screen a line below it.
-        page_shell("Settings", "", body.into())
+            group("Updates", vec![self.version_row()]),
+        ]
+        .spacing(theme::GROUP_PAD);
+        scroll(column![
+            row![heading("Settings"), support_button()]
+                .spacing(3)
+                .align_y(iced::Center),
+            Space::new().height(theme::HEADER_GAP),
+            body,
+        ])
     }
 
-    /// The app-level rows, which belong to no topic of their own. The login item
-    /// is first: it is the row about the program rather than about dictating, so
-    /// it is what somebody looks for before they have learned anything else.
     fn general_rows(&self) -> Vec<Element<'_, Message>> {
         let mut rows: Vec<Element<Message>> = Vec::new();
         // Only offered when systemd actually answered. A switch we cannot read
@@ -77,56 +49,38 @@ impl Console {
                 Message::ShowTray,
             ),
         ));
-        rows.push(setting(
-            "Sounds",
-            "",
-            toggle(self.settings.sound, self.travel("sound"), Message::Sound),
-        ));
         rows
     }
 
-    /// What starts and ends a dictation. "Chord" is what the daemon calls a
-    /// key combination and it is musician's jargon out here - every product in
-    /// this category says shortcut or hotkey, so the screen says Keys under a
-    /// group called Shortcut.
     fn shortcut_rows(&self) -> Vec<Element<'_, Message>> {
+        let (label, tone) = if let Some(error) = &self.chord_error {
+            (error.clone(), ERR)
+        } else if self.capturing {
+            ("Press a shortcut. Esc cancels.".to_owned(), ACCENT)
+        } else {
+            (self.settings.shortcut_label(), MUTED)
+        };
         vec![
-            setting(
-                "Hold to talk",
-                "",
-                toggle(
-                    self.settings.push_to_talk,
-                    self.travel("push_to_talk"),
-                    Message::PushToTalk,
-                ),
-            ),
             crate::layout::setting_toned(
-                "Keys",
-                self.chord_error.as_deref().unwrap_or(if self.capturing {
-                    "Press and release a key or shortcut. Esc cancels."
-                } else {
-                    ""
-                }),
-                if self.chord_error.is_some() {
-                    ERR
-                } else {
-                    FAINT
-                },
+                "Keyboard shortcut",
+                label,
+                tone,
                 row![
-                    text(if self.capturing {
-                        "Press keys…".to_string()
-                    } else {
-                        self.settings.hotkey.replace('+', " ")
-                    })
-                    .size(MICRO)
-                    .color(if self.capturing { ACCENT } else { MUTED }),
-                    Space::new().width(12),
                     // Reset earns its place only when the chord is not already
                     // the default - offered next to a chord that is the default,
                     // it is a button that does nothing.
-                    if !self.capturing && self.settings.hotkey != settings::DEFAULT_HOTKEY {
+                    if !self.capturing
+                        && self.can_capture
+                        && self.settings.hotkey != settings::DEFAULT_HOTKEY
+                    {
                         row![
-                            action_msg("Reset", false, Message::ResetChord),
+                            crate::control::action_padded(
+                                "Reset",
+                                false,
+                                1.0,
+                                7.0,
+                                Message::ResetChord
+                            ),
                             Space::new().width(8)
                         ]
                         .into()
@@ -146,130 +100,36 @@ impl Console {
                 .align_y(iced::Center)
                 .into(),
             ),
-        ]
-    }
-
-    /// What Offhand listens to, and what is done to the room before it does.
-    /// Ducking belongs here rather than with the sounds Offhand makes: it exists to
-    /// keep your speakers out of the microphone, which is a fact about the
-    /// input, not about the output.
-    /// Offhand transcribes and refines through OpenRouter, so this key is not a
-    /// preference - without it the hotkey has nothing to talk to. The box is
-    /// secure and never shows the saved key back in full: what is on disk is a
-    /// credential, and re-displaying it only invites a shoulder-surf. A
-    /// fingerprint - the prefix and the last four characters - is the
-    /// exception: it says which key is saved without exposing enough of it to
-    /// use, which is the only thing worth reading here.
-    fn openrouter_rows(&self) -> Vec<Element<'_, Message>> {
-        let (note, tone) = self.key_note();
-        vec![crate::layout::setting_toned(
-            "API key",
-            note,
-            tone,
-            row![
-                crate::interaction::field(|amount| {
-                    iced::widget::text_input("Paste your OpenRouter key", &self.typing_key)
-                        .secure(true)
-                        .on_input(Message::TypingKey)
-                        .on_submit(Message::SaveKey)
-                        .size(BODY)
-                        .padding([10, 12])
-                        .width(Length::Fill)
-                        .style(move |theme, status| {
-                            super::editorial::input_style(theme, status, amount.get())
-                        })
-                        .into()
-                }),
-                Space::new().width(8),
-                if openrouter::can_save(&self.typing_key) {
-                    crate::control::action_padded(
-                        "Save",
-                        true,
-                        1.0,
-                        [10.0, 14.0],
-                        Some(Message::SaveKey),
-                    )
+            setting(
+                "Hold to talk",
+                if self.settings.push_to_talk {
+                    "Double-tap to go hands-free."
                 } else {
-                    crate::control::action_padded(
-                        "Remove",
-                        false,
-                        if self.settings.openrouter_key.is_some() {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        [10.0, 14.0],
-                        self.settings
-                            .openrouter_key
-                            .is_some()
-                            .then_some(Message::ClearKey),
-                    )
+                    "Tap to start. Tap again to finish."
                 },
-            ]
-            .align_y(iced::Center)
-            .into(),
-        )]
-    }
-
-    /// The one line under "API key", and the colour to draw it in.
-    ///
-    /// Saving tests the key, so this says what happened rather than what could
-    /// be tried: a separate Test action asked for two presses to answer one
-    /// question, and put a button on a row of its own to do it.
-    fn key_note(&self) -> (String, Color) {
-        if let Some(error) = &self.key_error {
-            return (error.clone(), ERR);
-        }
-        if self.testing_key {
-            return ("Checking…".to_string(), MUTED);
-        }
-        match &self.key_test {
-            // Not the model name: which model refines is a fact about the
-            // build, not about the key, and it has already changed once.
-            Some(openrouter::Outcome::Accepted) => ("Active".to_string(), OK),
-            Some(openrouter::Outcome::Rejected(reason)) => (format!("Rejected: {reason}"), ERR),
-            Some(openrouter::Outcome::Unreachable(reason)) => {
-                (format!("No answer from OpenRouter: {reason}"), ERR)
-            }
-            Some(openrouter::Outcome::NoKey) | None => {
-                match self.settings.openrouter_key.as_deref() {
-                    Some(key) => (openrouter::fingerprint(key), FAINT),
-                    None => ("No key saved".to_string(), MUTED),
-                }
-            }
-        }
-    }
-
-    fn channel_rows(&self) -> Vec<Element<'_, Message>> {
-        let on = self.channel == crate::system::Channel::Experimental;
-        // Once opted in, the running release is the only thing left to say:
-        // what the channel is was already answered by the switch being on, and
-        // the terms of it are what the off state is for.
-        let note = if self.updating {
-            "Downloading and verifying the release…".to_string()
-        } else if matches!(self.update, update::Status::Installed(_)) {
-            "Restart Offhand to apply.".to_string()
-        } else if on {
-            update::running().to_string()
-        } else {
-            "Try upcoming changes before they reach stable. Experimental builds may be less reliable.".to_string()
-        };
-        vec![setting(
-            "Experimental build",
-            note,
-            toggle(on, self.travel("channel"), Message::SetChannel),
-        )]
+                toggle(
+                    self.settings.push_to_talk,
+                    self.travel("push_to_talk"),
+                    Message::PushToTalk,
+                ),
+            ),
+        ]
     }
 
     fn microphone_rows(&self) -> Vec<Element<'_, Message>> {
         vec![
             setting(
-                "Input",
+                "Microphone",
                 self.input_hint(),
                 action_msg("Change", false, Message::PickInput),
             ),
             setting(
-                "Lower other apps",
+                "Play start and stop sounds",
+                "",
+                toggle(self.settings.sound, self.travel("sound"), Message::Sound),
+            ),
+            setting(
+                "Lower other audio while recording",
                 "",
                 value_slider(
                     0..=100,
@@ -402,15 +262,18 @@ impl Console {
                 // the row is `Fill`, so the close button keeps the corner.
                 iced::widget::container(column![
                     row![
-                        text("Microphone").size(HEAD).color(dissolve(FG, lift)),
+                        text("Microphone")
+                            .font(theme::SEMIBOLD)
+                            .size(HEAD)
+                            .color(dissolve(FG, lift)),
                         Space::new().width(Length::Fill),
-                        close_btn(lift),
+                        close_btn(Message::ClosePicker, lift),
                     ]
                     .align_y(iced::Center),
                     Space::new().height(4),
-                    text("Offhand records from this. Your system default stays as it is.")
+                    text("Choose a microphone for Offhand only.")
                         .size(MICRO)
-                        .color(dissolve(FAINT, lift)),
+                        .color(dissolve(MUTED, lift)),
                 ])
                 .padding(iced::Padding::ZERO.left(11)),
                 Space::new().height(14),
@@ -456,4 +319,22 @@ impl Console {
             .into(),
         )
     }
+}
+
+fn support_button() -> Element<'static, Message> {
+    let icon = crate::control::icon_button(
+        crate::layout::section_icon(Section::Support, MUTED),
+        Message::Select(Section::Support),
+        1.0,
+        false,
+    );
+    tooltip(
+        icon,
+        container(text("Support and app details").size(MICRO))
+            .padding([5, 8])
+            .style(container::dark),
+        tooltip::Position::Right,
+    )
+    .gap(6)
+    .into()
 }
