@@ -6,17 +6,19 @@
 //! so this file stays the map rather than the territory.
 
 use crate::*;
-use iced::widget::{column, container, row, stack, text, Space};
-use iced::{Center, Element, Fill, Length, Padding};
+use iced::widget::{column, container, responsive, row, stack, Space};
+use iced::{Background, Element, Fill, Padding};
 
-const RAIL_SIDE: f32 = 11.0;
+fn rail_width(window: f32) -> f32 {
+    (window * 0.19).round().clamp(176.0, 200.0)
+}
 
-mod about;
 mod editorial;
 mod history;
 mod overview;
 mod preferences;
 mod style;
+mod support;
 mod vocabulary;
 
 pub(crate) fn preload_images() -> Task<Message> {
@@ -29,9 +31,22 @@ impl Console {
         // move between sections that have nothing on them yet, and offering
         // it here would be offering the user several ways to watch the same
         // download from somewhere it cannot be seen.
-        // The rail/pane divider is its own element: a container border applies
-        // to all four sides, and only this edge should be drawn.
-        let console = row![self.rail(), vertical_hairline(), self.pane()];
+        let section = if self.incomplete() && !self.section.works_without_models() {
+            Section::Overview
+        } else {
+            self.section
+        };
+        let console = responsive(move |size| {
+            row![
+                self.rail(section.parent(), rail_width(size.width) - HAIRLINE),
+                container(Space::new().width(HAIRLINE).height(Fill)).style(|_| container::Style {
+                    background: Some(Background::Color(theme::LINE)),
+                    ..Default::default()
+                }),
+                self.pane(section)
+            ]
+            .into()
+        });
 
         let Some(state) = self.download.as_ref().filter(|_| self.showing_setup) else {
             // A dialog is the only other thing in this window allowed to sit on
@@ -56,70 +71,48 @@ impl Console {
 
     // -- rail ---------------------------------------------------------------
 
-    fn rail(&self) -> Element<'_, Message> {
-        // Sized so the small letters of the name match the rail's labels.
-        let title = container(crate::brand::lockup(BODY * 1.15, FG));
-        let (title, rail_top) = if cfg!(target_os = "macos") {
-            let title = title
-                .height(TITLE_BAR_HEIGHT)
-                .align_y(Center)
-                .padding(Padding::ZERO.left(TITLE_AFTER_BUTTONS - RAIL_SIDE));
-            (title, 0.0)
+    fn rail(&self, current: Section, width: f32) -> Element<'_, Message> {
+        let compact = width < 196.0;
+        let inset = if compact { 12.0 } else { 14.0 };
+        let top = if cfg!(target_os = "macos") {
+            TITLE_BAR_HEIGHT
         } else {
-            (title.padding([0, 9]), 26.0)
+            36.0
         };
-        let mut items = column![title, Space::new().height(14)].spacing(2);
+        let logo_height = if compact { 22.0 } else { 24.0 };
+        let title = container(crate::brand::lockup(logo_height, ACCENT)).padding([0, 12]);
+        let mut items = column![title, Space::new().height(20)].spacing(4);
 
-        for section in Section::ALL {
-            let selected = section == self.section;
-            let warmth = self.nav_motion[section as usize].value(self.now);
+        for (section, hover) in Section::RAIL.into_iter().zip(&self.nav_motion) {
+            if section == Section::Settings {
+                items = items.push(Space::new().height(Fill));
+            }
             let enabled = !self.incomplete() || section.works_without_models();
-            items = items.push(nav(section, selected, warmth, enabled));
+            items = items.push(nav(
+                section,
+                section == current,
+                hover.value(self.now),
+                enabled,
+            ));
         }
 
-        container(
-            column![
-                items,
-                Space::new().height(Fill),
-                // A debug build says so, and says when it was made. See
-                // `update::dev_note`. Fixed at compile time, so no space is
-                // reserved for it: an empty line lifted the version off the
-                // bottom of a release build's rail.
-                container(
-                    column![text(update::running()).size(MICRO).color(FAINT)].extend(
-                        update::dev_note().map(|note| text(note).size(MICRO).color(FAINT).into())
-                    )
-                )
-                .padding([0, 9]),
-            ]
-            .spacing(0),
-        )
-        .width(Length::Fixed(RAIL_WIDTH))
-        .height(Fill)
-        .padding(Padding::from([26.0, RAIL_SIDE]).top(rail_top))
-        .into()
+        container(items.height(Fill))
+            .width(width)
+            .height(Fill)
+            .padding(Padding::from([20.0, inset]).top(top))
+            .into()
     }
 
     // -- pane ---------------------------------------------------------------
 
-    fn pane(&self) -> Element<'_, Message> {
-        // A disabled nav item cannot be clicked, but `OFFHAND_SECTION` can open
-        // one directly and a section can be disabled while it is already open -
-        // stopping setup from Style would leave it on screen with a nav that
-        // says it is unavailable. Overview is where the way out is.
-        let section = if self.incomplete() && !self.section.works_without_models() {
-            Section::Overview
-        } else {
-            self.section
-        };
-
+    fn pane(&self, section: Section) -> Element<'_, Message> {
         let content = match section {
             Section::Overview => self.overview_section(),
             Section::History => self.history_section(),
             Section::Settings => self.preferences_section(),
             Section::Vocabulary => self.vocabulary_section(),
             Section::Style => self.style_section(),
-            Section::About => self.about_section(),
+            Section::Support => self.support_section(),
         };
 
         // Left only, not both sides: a right pad here would sit outside the
@@ -128,7 +121,7 @@ impl Console {
         // where every other app puts one - flush against the edge it scrolls.
         // `scroll_pad` owns the right side, on the content, so the bar can
         // sit at the edge while the text keeps its own margin from it.
-        let left = if matches!(self.section, Section::History) {
+        let left = if matches!(section, Section::History) {
             PANE_INSET - ENTRY_INSET
         } else {
             PANE_INSET
@@ -152,6 +145,10 @@ impl Console {
             .width(Fill)
             .height(Fill)
             .padding(iced::Padding::default().left(left))
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG)),
+                ..Default::default()
+            })
             .into()
     }
 }

@@ -42,16 +42,6 @@ pub(crate) fn panel_at<'a>(fade: f32, content: Element<'a, Message>) -> Element<
         .into()
 }
 
-pub(crate) fn card<'a>(title: &'a str, content: Element<'a, Message>) -> Element<'a, Message> {
-    container(column![
-        text(title).size(LABEL).color(MUTED),
-        Space::new().height(12),
-        content,
-    ])
-    .width(Fill)
-    .into()
-}
-
 pub(crate) fn stat_tile(
     label: &'static str,
     value: String,
@@ -59,7 +49,7 @@ pub(crate) fn stat_tile(
 ) -> Element<'static, Message> {
     let (note, colour) = note;
     container(column![
-        text(label).size(MICRO).color(MUTED),
+        text(label).size(LABEL).color(MUTED),
         Space::new().height(9),
         text(value).size(32).color(FG),
         Space::new().height(5),

@@ -4,7 +4,6 @@
 //! contribution graph shape, because it is the shape people already know how
 //! to read at a glance.
 
-use crate::card::card;
 use crate::format::{commas, plural};
 use crate::theme::{
     mix, ACCENT, BG, CALENDAR_WEEKS, CELL, CELL_GAP, FAINT, FG, HAIRLINE, LINE, MICRO, MUTED,
@@ -255,20 +254,22 @@ pub(crate) fn calendar_card(days: &[history::Day]) -> Element<'_, Message> {
         )
     };
 
-    card(
-        "Activity",
-        column![
-            grid,
-            Space::new().height(14),
-            row![
-                text(caption).size(MICRO).color(MUTED),
-                Space::new().width(Fill),
-                legend(),
-            ]
-            .align_y(iced::Center),
+    column![
+        row![
+            text("Activity")
+                .font(crate::theme::SEMIBOLD)
+                .size(crate::theme::HEAD)
+                .color(FG),
+            Space::new().width(Fill),
+            legend(),
         ]
-        .into(),
-    )
+        .align_y(iced::Center),
+        Space::new().height(12),
+        grid,
+        Space::new().height(14),
+        text(caption).size(MICRO).color(MUTED),
+    ]
+    .into()
 }
 
 /// Mon/Wed/Fri only. Seven labels down a 13-pixel row pitch is a wall of text

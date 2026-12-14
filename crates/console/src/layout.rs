@@ -5,23 +5,22 @@
 //! a row that knows its own padding is a row that cannot be indented by
 //! half a step on one screen and not the next.
 
-use crate::control::{hairline, menu_item, menu_panel, menu_rule, more_btn};
+use crate::control::{menu_item, menu_panel, menu_rule, more_btn};
 use crate::format::{clip_tail, display_path};
 use crate::theme::{
-    dissolve, mix, BG, BODY, CONTENT_RIGHT, ENTRY_INSET, FAINT, FG, GROUP_GAP, GROUP_PAD,
-    LABEL_GAP, MICRO, MUTED, PAGE_TOP, RADIUS, RAIL_ON, ROW_PAD, SCROLL_PAD, TITLE,
+    dissolve, mix, BG, BODY, CONTENT_RIGHT, ENTRY_INSET, FAINT, FG, GROUP_GAP, HEAD, LABEL_GAP,
+    MICRO, MUTED, PAGE_TOP, RADIUS, ROW_PAD, SEMIBOLD, TITLE,
 };
 use crate::{history, settings, Message, Section};
 use iced::widget::{button, column, container, responsive, row, scrollable, text, Space};
 use iced::{Background, Border, Color, Element, Fill, Length};
 
 /// How one History row is drawn, beyond the entry itself.
-pub(crate) struct RowView<'a> {
+pub(crate) struct RowView {
     pub copied: bool,
     pub warmth: f32,
     /// The menu's fade and whether it still takes clicks, while it is up.
     pub menu: Option<(f32, bool)>,
-    pub restyle: Option<&'a history::Restyle>,
     /// 0 to 1, how far the version on screen has faded in since it changed.
     pub reveal: f32,
 }
@@ -32,7 +31,7 @@ pub(crate) fn entry_row<'a>(
     entry: &'a history::Entry,
     index: usize,
     now: u64,
-    view: RowView<'a>,
+    view: RowView,
 ) -> Element<'a, Message> {
     let when = history::ago(entry.at, now);
     let when = if when.is_empty() {
@@ -40,8 +39,8 @@ pub(crate) fn entry_row<'a>(
     } else {
         when
     };
-    let (level, shown) = entry.shown(view.restyle);
-    let writing = view.restyle.and_then(|restyle| restyle.writing);
+    let (level, shown) = entry.shown();
+    let writing = entry.restyle.writing.as_ref().map(|request| request.level);
     let duration = history::duration(entry.spoken);
     let words = crate::format::plural(shown.split_whitespace().count() as u32, "word");
     let transcript = text(shown).size(BODY).line_height(1.65).color(dissolve(
@@ -50,9 +49,8 @@ pub(crate) fn entry_row<'a>(
     ));
     // Small print beside the time, in the same colour: it answers "why does
     // this one still have my stumbles in it", or names the version on screen
-    // when it is not the one that was pasted, so a row switched last week is
-    // never mistaken for what went to the cursor.
-    let failed = view.restyle.and_then(|restyle| restyle.failed.as_ref());
+    // when it differs from the saved version.
+    let failed = entry.restyle.failed.as_ref();
     let (note, detail): (Option<String>, Option<&str>) = if let Some(level) = writing {
         (Some(format!("{}…", history::version_name(level))), None)
     } else if let Some((level, why)) = failed {
@@ -60,7 +58,7 @@ pub(crate) fn entry_row<'a>(
             Some(format!("{} failed", history::version_name(*level))),
             Some(why.as_str()),
         )
-    } else if let Some(level) = level.filter(|level| Some(*level) != entry.pasted) {
+    } else if let Some(level) = level.filter(|level| Some(*level) != entry.saved) {
         (Some(history::version_name(level).to_owned()), None)
     } else {
         (
@@ -90,15 +88,17 @@ pub(crate) fn entry_row<'a>(
 
     let open = view.menu.is_some_and(|(_, open)| open);
     let menu = view.menu.map(|(fade, _)| {
-        // An entry whose level was never recorded offers its pasted text
-        // under that name rather than claim a level it may not have been.
-        let unknown = entry.pasted.is_none().then(|| {
+        let unknown = entry.saved.is_none().then(|| {
             menu_item(
-                "Pasted",
+                if entry.delivery == history::Delivery::Sent {
+                    "Pasted"
+                } else {
+                    "Saved"
+                },
                 "",
                 level.is_none(),
                 fade,
-                Message::ShowAs(index, None),
+                Message::ShowAs(entry.id.clone(), None),
             )
         });
         let mut items: Vec<Element<'a, Message>> = unknown
@@ -106,19 +106,21 @@ pub(crate) fn entry_row<'a>(
             .chain(settings::Cleanup::ALL.into_iter().map(|item| {
                 menu_item(
                     history::version_name(item),
-                    if Some(item) == entry.pasted {
-                        "pasted"
-                    } else {
-                        ""
-                    },
+                    entry.tag(item),
                     Some(item) == level,
                     fade,
-                    Message::ShowAs(index, Some(item)),
+                    Message::ShowAs(entry.id.clone(), Some(item)),
                 )
             }))
             .collect();
         items.push(menu_rule(fade));
-        items.push(menu_item("Copy", "", false, fade, Message::Copy(index)));
+        items.push(menu_item(
+            "Copy",
+            "",
+            false,
+            fade,
+            Message::Copy(entry.id.clone()),
+        ));
         menu_panel(fade, items)
     });
     let more = crate::menu::anchored(
@@ -128,31 +130,32 @@ pub(crate) fn entry_row<'a>(
         Message::CloseEntryMenu,
     );
 
+    let metadata = row![
+        text(when).size(MICRO).color(MUTED),
+        text(format!("· {duration} · {words}"))
+            .size(MICRO)
+            .color(FAINT),
+    ]
+    .extend(
+        entry
+            .delivery
+            .note()
+            .map(|status| Element::from(text(format!("· {status}")).size(MICRO).color(MUTED))),
+    )
+    .extend(note)
+    .spacing(6)
+    .align_y(iced::Center)
+    .width(Fill);
     let content = column![
-        row![
-            text(when).size(MICRO).color(MUTED),
-            text(format!("· {duration} · {words}"))
-                .size(MICRO)
-                .color(FAINT),
-        ]
-        .extend(note)
-        .push(Space::new().width(Fill))
-        .push(more)
-        .spacing(6)
-        .align_y(iced::Center),
-        Space::new().height(4),
+        row![metadata, more].spacing(6).align_y(iced::Center),
         transcript,
     ];
     let warmth = view.warmth;
     let body = container(content)
-        .padding(ENTRY_INSET)
+        .padding(iced::Padding::from([10.0, ENTRY_INSET]).top(8.0))
         .width(Fill)
         .style(move |_theme| container::Style {
-            background: Some(Background::Color(mix(
-                Color::TRANSPARENT,
-                RAIL_ON,
-                warmth * 0.45,
-            ))),
+            background: Some(Background::Color(dissolve(FG, warmth * 0.018))),
             border: Border {
                 radius: RADIUS.into(),
                 ..Default::default()
@@ -171,6 +174,8 @@ pub(crate) fn entry_list<'a>(rows: impl Into<Element<'a, Message>>) -> Element<'
         .on_exit(Message::HoverEntry(None))
         .into()
 }
+
+pub(crate) const PANE: &str = "offhand-pane";
 
 /// A scrollable with no bar at all.
 ///
@@ -213,6 +218,7 @@ pub(crate) fn scroll_inset<'a>(
                     .right(right),
             ),
         )
+        .id(PANE)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
                 .width(0)
@@ -223,141 +229,74 @@ pub(crate) fn scroll_inset<'a>(
     )
 }
 
-/// A page's heading. Lives in the scroll with the rest of the page, so a
-/// short window can give the rows the room instead of keeping a title parked
-/// over them. The top inset is on `scroll`'s content, so every page starts
-/// on the same line and that air is still there when you scroll back up.
-/// An empty subtitle is a page whose title says the whole thing, and it takes
-/// no room at all - not a blank line under the title. Most pages here are in
-/// that shape now, so the gap has to go with the sentence rather than being
-/// held open for one that is not coming.
-pub(crate) fn heading<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, Message> {
-    let mut block = column![text(title).size(TITLE).color(FG)];
-    if !subtitle.is_empty() {
-        block = block.push(Space::new().height(10));
-        block = block.push(text(subtitle).size(BODY).color(MUTED));
-    }
-    block.push(Space::new().height(SCROLL_PAD)).into()
+pub(crate) fn heading(title: &'static str) -> Element<'static, Message> {
+    container(text(title).font(SEMIBOLD).size(TITLE).color(FG))
+        .height(crate::theme::CONTROL_HEIGHT)
+        .align_y(iced::Center)
+        .into()
 }
 
-/// A section headed by the logo in place of a title, for the page that says
-/// what the app is. The logo already spells the name, so a title under it
-/// would say it twice.
-pub(crate) fn branded_section_shell<'a>(
-    subtitle: &'a str,
-    rows: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    scroll(column![
-        crate::brand::lockup(TITLE * 1.6, FG),
-        Space::new().height(14),
-        text(subtitle).size(BODY).color(MUTED),
-        Space::new().height(SCROLL_PAD),
-        hairlined(rows)
-    ])
-}
-
-/// Rows with a rule between each pair and none at either end.
-fn hairlined<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    let mut list = column![];
-    let count = rows.len();
-    for (index, entry) in rows.into_iter().enumerate() {
-        list = list.push(entry);
-        if index + 1 < count {
-            list = list.push(hairline());
-        }
-    }
-    list.into()
-}
-
-/// A labelled block of rows, for a page that edits more than one thing.
-///
-/// The label is what makes a long settings page readable: without it the rows
-/// are one undifferentiated list and you have to read every one to find the
-/// section you wanted. Groups are told apart by air and a label rather than by
-/// a rule, because a rule between groups reads as just another row boundary -
-/// which is the one thing it must not look like.
 pub(crate) fn group<'a>(label: &'a str, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     column![
-        Space::new().height(GROUP_PAD),
-        text(label).size(MICRO).color(MUTED),
+        text(label).font(SEMIBOLD).size(HEAD).color(FG),
         Space::new().height(GROUP_GAP),
-        hairlined(rows),
+        column(rows),
     ]
     .into()
 }
 
-/// The shape every settings screen shares: a heading and a body that scroll
-/// together. The title yields its room in a short window.
-///
-/// There used to be a footer docked under the pane, and the last thing left in
-/// it was "Saved. Applies to your next dictation." after every toggle - a bar
-/// that appeared to congratulate the user for a switch they had just watched
-/// move. A save that worked needs no announcement. The one thing worth saying,
-/// a save that did not, is on Overview with the other faults.
-pub(crate) fn page_shell<'a>(
-    title: &'a str,
-    subtitle: &'a str,
-    content: Element<'a, Message>,
-) -> Element<'a, Message> {
-    scroll(column![heading(title, subtitle), content])
-}
-
-/// A rail item behaves like a button, because it is one: the whole row lights,
-/// not just its label. Selection holds a permanent muted background so the
-/// current section is legible at a glance, and hover raises any row toward the
-/// same treatment - so the thing under the pointer looks like the thing that
-/// would happen if you clicked.
-///
-/// `warmth` is how far into the hover this row is, 0 to 1.
 pub(crate) fn nav(
     section: Section,
     selected: bool,
     warmth: f32,
     enabled: bool,
 ) -> Element<'static, Message> {
-    // Disabled sits below rest, not above it: the point is that there is
-    // nothing here yet, and a greyed item that lights up on hover is an item
-    // still promising something.
+    let colour = if !enabled {
+        mix(BG, MUTED, 0.45)
+    } else if selected {
+        crate::theme::ACCENT
+    } else {
+        mix(MUTED, FG, warmth)
+    };
+    let fill = if selected { 0.087 } else { 0.037 * warmth };
+    let content = row![
+        section_icon(section, colour),
+        text(section.label()).size(BODY).color(colour)
+    ]
+    .spacing(10)
+    .align_y(iced::Center);
+    let item = button(content)
+        .width(Fill)
+        .padding([8, 12])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(dissolve(FG, fill))),
+            text_color: colour,
+            border: Border {
+                radius: RADIUS.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
     if !enabled {
-        return button(text(section.label()).size(BODY).color(mix(BG, MUTED, 0.45)))
-            .width(Fill)
-            .padding([6, 9])
-            .style(|_theme, _status| button::Style {
-                background: None,
-                text_color: mix(BG, MUTED, 0.45),
-                border: Border {
-                    radius: RADIUS.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .into();
+        return item.into();
     }
+    iced::widget::mouse_area(item.on_press(Message::Select(section)))
+        .on_enter(Message::Hover(Some(section)))
+        .on_exit(Message::Hover(None))
+        .into()
+}
 
-    let colour = if selected { FG } else { mix(MUTED, FG, warmth) };
-    // Selected sits at full weight; hover approaches it without arriving, so
-    // the two never read as the same state. 0.7 rather than 0.55 because a
-    // hover you have to look for is a hover that is not doing its job.
-    let fill = if selected { 1.0 } else { warmth * 0.7 };
-
-    iced::widget::mouse_area(
-        button(text(section.label()).size(BODY).color(colour))
-            .width(Fill)
-            .padding([6, 9])
-            .style(move |_theme, _status| button::Style {
-                background: Some(Background::Color(mix(Color::TRANSPARENT, RAIL_ON, fill))),
-                text_color: colour,
-                border: Border {
-                    radius: RADIUS.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .on_press(Message::Select(section)),
-    )
-    .on_enter(Message::Hover(Some(section)))
-    .on_exit(Message::Hover(None))
-    .into()
+pub(crate) fn section_icon(section: Section, colour: Color) -> Element<'static, Message> {
+    let glyph = match section {
+        Section::Overview => include_bytes!("../icons/home.svg").as_slice(),
+        Section::History => include_bytes!("../icons/history.svg").as_slice(),
+        Section::Vocabulary => include_bytes!("../icons/book.svg").as_slice(),
+        Section::Style => include_bytes!("../icons/pen.svg").as_slice(),
+        Section::Settings => include_bytes!("../icons/settings.svg").as_slice(),
+        Section::Support => include_bytes!("../icons/support.svg").as_slice(),
+    };
+    crate::control::icon(glyph, crate::theme::ICON_SIZE, colour)
 }
 
 /// A label and its explanation on the left, the control on the right.
@@ -371,7 +310,7 @@ pub(crate) fn setting<'a>(
     description: impl Into<String>,
     control: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    setting_toned(label, description, FAINT, control)
+    setting_toned(label, description, MUTED, control)
 }
 
 /// `setting`, with the description carrying a colour.
@@ -386,6 +325,7 @@ pub(crate) fn setting_toned<'a>(
     control: Element<'a, Message>,
 ) -> Element<'a, Message> {
     let description = description.into();
+    let padding = if description.is_empty() { 3.0 } else { ROW_PAD };
     let mut text_block = column![text(label).size(BODY).color(FG)];
     if !description.is_empty() {
         text_block = text_block.push(Space::new().height(LABEL_GAP));
@@ -402,11 +342,11 @@ pub(crate) fn setting_toned<'a>(
         ]
         .align_y(iced::Center),
     )
-    .padding([ROW_PAD, 0.0])
+    .padding([padding, 0.0])
     .into()
 }
 
-/// A read-only pair, for About. Same rhythm as `setting` without a control.
+/// A read-only pair for Support. Same rhythm as `setting` without a control.
 pub(crate) fn fact_row(label: &'static str, value: impl Into<String>) -> Element<'static, Message> {
     container(
         row![
@@ -440,10 +380,13 @@ pub(crate) fn fact_path(label: &'static str, path: &std::path::Path) -> Element<
                 // clip early rather than late, so a custom XDG path keeps the
                 // filename instead of running off the pane.
                 let chars = (size.width / 8.0).floor().max(8.0) as usize;
-                container(path_link(real.clone(), clip_tail(&shown, chars)))
-                    .width(Fill)
-                    .align_x(iced::alignment::Horizontal::Right)
-                    .into()
+                container(text_link(
+                    clip_tail(&shown, chars),
+                    Message::OpenPath(real.clone()),
+                ))
+                .width(Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .into()
             })
             .height(Length::Shrink),
         ]
@@ -453,11 +396,11 @@ pub(crate) fn fact_path(label: &'static str, path: &std::path::Path) -> Element<
     .into()
 }
 
-fn path_link(path: std::path::PathBuf, shown: String) -> Element<'static, Message> {
+fn text_link(shown: String, message: Message) -> Element<'static, Message> {
     crate::interaction::hover(move |amount| {
         button(text(shown).size(MICRO).wrapping(text::Wrapping::None))
-            .padding(0)
-            .on_press(Message::OpenPath(path))
+            .padding([5, 0])
+            .on_press(message)
             .style(move |_, _| button::Style {
                 text_color: mix(MUTED, FG, amount.get()),
                 ..Default::default()

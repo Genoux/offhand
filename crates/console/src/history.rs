@@ -5,7 +5,10 @@
 //! to be there whether or not anything is running.
 
 use crate::settings::Cleanup as Level;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// How many entries the window shows. The file keeps far more; this is what
 /// fits on a screen without becoming a log viewer.
@@ -15,16 +18,46 @@ pub fn path() -> PathBuf {
     offhand_paths::history_file()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Id {
+    Stored(Arc<str>),
+    Legacy(Arc<str>, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Sent,
+    Clipboard,
+    Failed,
+}
+
+impl Delivery {
+    fn read(value: &serde_json::Value) -> Self {
+        match value.get("delivery").and_then(|d| d.as_str()) {
+            Some("clipboard") => Self::Clipboard,
+            Some("failed") => Self::Failed,
+            _ => Self::Sent,
+        }
+    }
+
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Sent => None,
+            Self::Clipboard => Some("clipboard only"),
+            Self::Failed => Some("paste failed"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// What was pasted.
+    pub id: Id,
+    pub delivery: Delivery,
     pub text: String,
     /// The transcript before cleanup; the same as `text` when nothing changed.
     pub raw: String,
-    /// Which version `text` is, when the file can say. A pass that fell back
-    /// pasted the raw transcript, so that entry was pasted as `None` whatever
-    /// was asked for.
-    pub pasted: Option<Level>,
+    pub saved: Option<Level>,
+    pub restyle: Restyle,
     pub spoken: f32,
     pub at: u64,
     /// Why cleanup left the text like this, when it is worth saying. `None`
@@ -40,8 +73,7 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cleanup {
     Off,
-    /// Cleanup ran and its answer was refused, so the raw transcript is what
-    /// was pasted. Carries the guard that refused it.
+    Local,
     FellBack(String),
 }
 
@@ -51,6 +83,7 @@ impl Cleanup {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Off => "no polish",
+            Self::Local => "local polish",
             Self::FellBack(_) => "polish skipped",
         }
     }
@@ -59,12 +92,16 @@ impl Cleanup {
         match self {
             Self::FellBack(why) => Some(why),
             Self::Off => None,
+            Self::Local => {
+                Some("The editor was unreachable. Offhand made a basic edit on this device.")
+            }
         }
     }
 
     fn read(value: &serde_json::Value) -> Option<Self> {
         match value.get("cleanup")?.as_str()? {
             "off" => Some(Self::Off),
+            "local" => Some(Self::Local),
             "fell_back" => Some(Self::FellBack(
                 value
                     .get("reason")
@@ -80,42 +117,84 @@ impl Cleanup {
 /// The most recent entries, newest first. A missing file is an empty history,
 /// not an error: it just means nothing has been dictated yet.
 pub fn recent() -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path()) else {
+    let Ok(text) = std::fs::read(path()) else {
         return Vec::new();
     };
 
-    let mut entries: Vec<Entry> = text
-        .lines()
+    parse_entries(text)
+}
+
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    // A crash can split a UTF-8 character. Skip only the damaged line.
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| std::str::from_utf8(line).ok())
+}
+
+fn parse_entries(text: impl AsRef<[u8]>) -> Vec<Entry> {
+    // Count identical legacy lines from the start of the file. New rows
+    // shift every screen index, even when the timestamp and text repeat.
+    let mut occurrences = HashMap::new();
+    let lines: Vec<_> = lines(text.as_ref())
+        .map(|line| {
+            let count = occurrences.entry(line).or_insert(0);
+            *count += 1;
+            (line, *count)
+        })
+        .collect();
+    lines
+        .into_iter()
         .rev()
         .take(SHOWN)
-        .filter_map(|line| {
+        .filter_map(|(line, occurrence)| {
             let value: serde_json::Value = serde_json::from_str(line).ok()?;
             let text = value.get("text")?.as_str()?.to_owned();
             let cleanup = Cleanup::read(&value);
+            let id = match value.get("id").and_then(|id| id.as_str()) {
+                Some(id) if !id.is_empty() => Id::Stored(id.into()),
+                _ => Id::Legacy(line.into(), occurrence),
+            };
             Some(Entry {
+                id,
+                delivery: Delivery::read(&value),
+                restyle: Restyle::default(),
                 raw: value
                     .get("raw")
                     .and_then(|raw| raw.as_str())
                     .map_or_else(|| text.clone(), str::to_owned),
-                pasted: pasted_as(&value, cleanup.as_ref()),
+                saved: saved_as(&value, cleanup.as_ref()),
                 text,
                 spoken: value.get("spoken").and_then(|s| s.as_f64()).unwrap_or(0.0) as f32,
                 at: value.get("at").and_then(|a| a.as_u64()).unwrap_or(0),
                 cleanup,
             })
         })
+        .collect()
+}
+
+pub fn refresh(entries: &mut Vec<Entry>, incoming: Vec<Entry>) {
+    let mut restyles: HashMap<_, _> = std::mem::replace(entries, incoming)
+        .into_iter()
+        .map(|entry| (entry.id, entry.restyle))
         .collect();
-    entries.truncate(SHOWN);
-    entries
+    for entry in entries {
+        if let Some(restyle) = restyles.remove(&entry.id) {
+            entry.restyle = restyle;
+        }
+    }
 }
 
 /// `None` when the file cannot say. Entries written before the daemon
 /// recorded `level` were Polish or Prompt, and guessing Polish labelled every
 /// Prompt dictation as Polish, so asking for Prompt rewrote one prompt into
 /// another identical-looking one.
-fn pasted_as(value: &serde_json::Value, cleanup: Option<&Cleanup>) -> Option<Level> {
+fn saved_as(value: &serde_json::Value, cleanup: Option<&Cleanup>) -> Option<Level> {
     // `raw` is written only when it differs, so its absence means the
-    // transcript itself is what was pasted.
+    // transcript itself is what was saved.
+    if matches!(cleanup, Some(Cleanup::Local)) {
+        return None;
+    }
     if cleanup.is_some() || value.get("raw").is_none() {
         return Some(Level::None);
     }
@@ -127,9 +206,9 @@ fn pasted_as(value: &serde_json::Value, cleanup: Option<&Cleanup>) -> Option<Lev
 
 impl Entry {
     /// The text at `level` when the file already holds it: the raw transcript
-    /// and whatever was pasted. Any other level has to be asked for.
+    /// and whatever was saved. Any other level has to be asked for.
     pub fn version(&self, level: Level) -> Option<&str> {
-        if Some(level) == self.pasted {
+        if Some(level) == self.saved {
             Some(&self.text)
         } else if level == Level::None {
             Some(&self.raw)
@@ -138,19 +217,72 @@ impl Entry {
         }
     }
 
-    pub fn text_at<'a>(&'a self, level: Level, restyle: Option<&'a Restyle>) -> Option<&'a str> {
-        self.version(level)
-            .or_else(|| restyle.and_then(|restyle| restyle.written(level)))
+    fn text_at(&self, level: Level) -> Option<&str> {
+        self.version(level).or_else(|| self.restyle.written(level))
     }
 
-    /// The version on screen and its text. `None` is the pasted text of an
-    /// entry whose level the file never recorded.
-    pub fn shown<'a>(&'a self, restyle: Option<&'a Restyle>) -> (Option<Level>, &'a str) {
-        let level = restyle.and_then(|restyle| restyle.shown).or(self.pasted);
+    pub fn tag(&self, level: Level) -> &'static str {
+        if Some(level) == self.saved {
+            match self.delivery {
+                Delivery::Sent => "pasted",
+                Delivery::Clipboard | Delivery::Failed => "saved",
+            }
+        } else if self.text_at(level).is_none() {
+            "OpenRouter"
+        } else {
+            ""
+        }
+    }
+
+    pub fn shown(&self) -> (Option<Level>, &str) {
+        let level = self.restyle.shown.or(self.saved);
         let text = level
-            .and_then(|level| self.text_at(level, restyle))
+            .and_then(|level| self.text_at(level))
             .unwrap_or(&self.text);
         (level, text)
+    }
+
+    pub fn select(&mut self, level: Option<Level>) -> Option<Arc<Rewrite>> {
+        self.restyle.failed = None;
+        if let Some(level) = level.filter(|&level| self.text_at(level).is_none()) {
+            if self
+                .restyle
+                .writing
+                .as_ref()
+                .is_some_and(|pending| pending.level == level)
+            {
+                return None;
+            }
+            let request = Arc::new(Rewrite {
+                id: self.id.clone(),
+                level,
+            });
+            self.restyle.writing = Some(request.clone());
+            return Some(request);
+        }
+        self.restyle.writing = None;
+        self.restyle.show(level);
+        None
+    }
+
+    pub fn finish(&mut self, request: &Arc<Rewrite>, result: Result<String, String>) {
+        // The same level can be requested again while an earlier call runs.
+        if !self
+            .restyle
+            .writing
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, request))
+        {
+            return;
+        }
+        self.restyle.writing = None;
+        match result {
+            Ok(text) => {
+                self.restyle.written.push((request.level, text));
+                self.restyle.show(Some(request.level));
+            }
+            Err(why) => self.restyle.failed = Some((request.level, why)),
+        }
     }
 }
 
@@ -164,18 +296,19 @@ pub fn version_name(level: Level) -> &'static str {
     }
 }
 
-/// One entry seen at a level other than the one it was pasted at. Kept by the
-/// window for as long as it is open, never written back: the history file is
-/// the daemon's, and a second writer would race its appends.
+#[derive(Debug)]
+pub struct Rewrite {
+    pub id: Id,
+    pub level: Level,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Restyle {
-    /// The version on screen, `None` for the pasted one.
-    pub shown: Option<Level>,
+    shown: Option<Level>,
     written: Vec<(Level, String)>,
-    pub writing: Option<Level>,
+    pub writing: Option<Arc<Rewrite>>,
     pub failed: Option<(Level, String)>,
-    /// When the shown version last changed, for its fade-in.
-    pub since: Option<std::time::Instant>,
+    pub since: Option<Instant>,
 }
 
 impl Restyle {
@@ -186,16 +319,9 @@ impl Restyle {
             .map(|(_, text)| text.as_str())
     }
 
-    pub fn show(&mut self, level: Option<Level>, now: std::time::Instant) {
+    fn show(&mut self, level: Option<Level>) {
         self.shown = level;
-        self.failed = None;
-        self.since = Some(now);
-    }
-
-    pub fn wrote(&mut self, level: Level, text: String, now: std::time::Instant) {
-        self.writing = None;
-        self.written.push((level, text));
-        self.show(Some(level), now);
+        self.since = Some(Instant::now());
     }
 }
 
@@ -277,11 +403,11 @@ pub fn daily(days: usize) -> Vec<Day> {
     let mut buckets = vec![Day::default(); days];
     let today = now() / 86_400;
 
-    let Ok(text) = std::fs::read_to_string(path()) else {
+    let Ok(text) = std::fs::read(path()) else {
         return buckets;
     };
 
-    for line in text.lines() {
+    for line in lines(&text) {
         let Some(value) = serde_json::from_str::<serde_json::Value>(line).ok() else {
             continue;
         };
@@ -370,29 +496,122 @@ pub fn now() -> u64 {
 mod tests {
     use super::*;
 
-    fn pasted(line: &str) -> Option<Level> {
-        let value: serde_json::Value = serde_json::from_str(line).unwrap();
-        pasted_as(&value, Cleanup::read(&value).as_ref())
+    #[test]
+    fn same_second_rewrites_follow_their_row_through_a_refresh() {
+        for rows in [
+            r#"{"at":42,"text":"A"}
+{"at":42,"text":"B"}"#,
+            r#"{"id":"a","at":42,"text":"A"}
+{"id":"b","at":42,"text":"B"}"#,
+        ] {
+            let mut entries = parse_entries(rows);
+            let request = entries[0].select(Some(Level::Prompt)).unwrap();
+            let updated = format!("{rows}\n{}", r#"{"id":"c","at":42,"text":"C"}"#);
+            refresh(&mut entries, parse_entries(updated));
+            let target = entries.iter_mut().find(|e| e.id == request.id).unwrap();
+            target.finish(&request, Ok("Rewrite B".into()));
+            assert_eq!(entries[0].shown().1, "C");
+            assert_eq!(entries[1].shown().1, "Rewrite B");
+            assert_eq!(entries[2].shown().1, "A");
+            assert_eq!(entries[1].tag(Level::Prompt), "");
+            assert_eq!(entries[2].tag(Level::Prompt), "OpenRouter");
+        }
     }
 
-    /// A fallback pasted the raw transcript whatever level was asked for, so
-    /// History must mark Raw as pasted and offer that level as a rewrite.
     #[test]
-    fn the_pasted_version_is_what_reached_the_cursor() {
+    fn an_interrupted_multibyte_character_does_not_hide_recoverable_text() {
+        let rows = b"{\"text\":\"partial\xc3\n{\"text\":\"Recover me\",\"delivery\":\"failed\"}\n";
+        let entries = parse_entries(rows);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].shown().1, "Recover me");
+        assert_eq!(entries[0].delivery, Delivery::Failed);
+    }
+
+    #[test]
+    fn identical_legacy_lines_remain_distinct_when_another_is_appended() {
+        let line = r#"{"text":"Same"}"#;
+        let mut entries = parse_entries(format!("{line}\n{line}"));
+        let request = entries[0].select(Some(Level::Light)).unwrap();
+        entries[0].finish(&request, Ok("Same.".into()));
+        refresh(
+            &mut entries,
+            parse_entries(format!("{line}\n{line}\n{line}")),
+        );
+        assert_eq!(entries[0].shown().1, "Same");
+        assert_eq!(entries[1].shown().1, "Same.");
+        assert_eq!(entries[2].shown().1, "Same");
+    }
+
+    #[test]
+    fn stale_results_cannot_override_a_newer_selection_or_retry() {
+        let mut entry = parse_entries(r#"{"id":"a","text":"raw","cleanup":"off"}"#).remove(0);
+        let first = entry.select(Some(Level::Prompt)).unwrap();
+        assert!(entry.select(Some(Level::Prompt)).is_none());
+        assert!(entry.select(Some(Level::None)).is_none());
+        entry.finish(&first, Ok("Stale".into()));
+        assert_eq!(entry.shown().1, "raw");
+
+        let second = entry.select(Some(Level::Prompt)).unwrap();
+        let polish = entry.select(Some(Level::Light)).unwrap();
+        let latest = entry.select(Some(Level::Prompt)).unwrap();
+        entry.finish(&second, Ok("Old prompt".into()));
+        assert!(entry.restyle.writing.is_some());
+        entry.finish(&latest, Ok("New prompt".into()));
+        entry.finish(&polish, Err("Old error".into()));
+        assert_eq!(entry.shown().1, "New prompt");
+        assert!(entry.restyle.failed.is_none());
+    }
+
+    #[test]
+    fn recovery_rows_do_not_claim_a_paste_and_uncached_edits_name_openrouter() {
+        let entries = parse_entries(
+            r#"{"text":"Old entry"}
+{"text":"Copied","delivery":"clipboard"}
+{"text":"Recover me","delivery":"failed","cleanup":"off"}"#,
+        );
+        assert_eq!(entries[0].delivery.note(), Some("paste failed"));
+        assert_eq!(entries[1].delivery.note(), Some("clipboard only"));
+        assert_eq!(entries[2].delivery.note(), None);
+        assert_eq!(entries[0].tag(Level::None), "saved");
+        assert_eq!(entries[1].tag(Level::None), "saved");
+        assert_eq!(entries[2].tag(Level::None), "pasted");
+        assert_eq!(entries[0].tag(Level::Light), "OpenRouter");
+        assert_eq!(entries[0].tag(Level::Prompt), "OpenRouter");
+    }
+
+    fn saved(line: &str) -> Option<Level> {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        saved_as(&value, Cleanup::read(&value).as_ref())
+    }
+
+    #[test]
+    fn local_edits_keep_both_versions_and_allow_an_online_retry() {
+        let mut entries =
+            parse_entries(r#"{"cleanup":"local","level":"light","raw":"um hello","text":"Hello"}"#);
+        let entry = &mut entries[0];
+        assert_eq!(entry.shown(), (None, "Hello"));
+        assert_eq!(entry.version(Level::None), Some("um hello"));
+        assert!(entry.select(Some(Level::Light)).is_some());
+    }
+
+    /// A fallback saved the raw transcript whatever level was asked for, so
+    /// History must mark Raw as saved and offer that level as a rewrite.
+    #[test]
+    fn the_saved_version_reflects_the_cleanup_outcome() {
         assert_eq!(
-            pasted(r#"{"cleanup":"applied","level":"prompt","raw":"um"}"#),
+            saved(r#"{"cleanup":"applied","level":"prompt","raw":"um"}"#),
             Some(Level::Prompt)
         );
         assert_eq!(
-            pasted(r#"{"cleanup":"fell_back","level":"prompt"}"#),
+            saved(r#"{"cleanup":"fell_back","level":"prompt"}"#),
             Some(Level::None)
         );
         assert_eq!(
-            pasted(r#"{"cleanup":"off","level":"none"}"#),
+            saved(r#"{"cleanup":"off","level":"none"}"#),
             Some(Level::None)
         );
-        assert_eq!(pasted(r#"{"cleanup":"unchanged"}"#), Some(Level::None));
-        assert_eq!(pasted(r#"{"cleanup":"applied","raw":"um"}"#), None);
+        assert_eq!(saved(r#"{"cleanup":"unchanged"}"#), Some(Level::None));
+        assert_eq!(saved(r#"{"cleanup":"applied","raw":"um"}"#), None);
     }
 
     #[test]

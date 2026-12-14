@@ -8,9 +8,7 @@
 //! The same screen runs when a file the daemon pins goes missing or comes
 //! back the wrong length: `offhand check --porcelain` finds that at launch, and
 //! Overview's banner offers the same download under a different name, Repair.
-//! Refining is not this screen's business - it lives behind an OpenRouter key
-//! on the Settings screen, and a missing key never blocks dictation the way a
-//! missing recogniser does.
+//! Local dictation is available even when cleanup has no credential.
 //!
 //! The download itself is `offhand install --porcelain`, not a copy of it. The
 //! pinned revision and sha256s live in the daemon's `install.rs` and are the
@@ -23,7 +21,7 @@ use crate::Message;
 use iced::widget::canvas::{self, Canvas, Path, Stroke};
 use iced::widget::{column, container, stack, text, Space};
 use iced::{mouse, Element, Fill, Length, Point, Radians, Rectangle, Renderer, Theme};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 
 /// Whether this machine still needs setting up.
@@ -71,77 +69,64 @@ pub fn install() -> impl iced::futures::Stream<Item = Event> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
 
     std::thread::spawn(move || {
-        let mut child = match Command::new(crate::system::offhand_program())
-            .args(["install", "--porcelain"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            // The installer's own errors, and curl's. Kept off the protocol
-            // stream but not thrown away - a failed install without a reason
-            // is the worst version of this screen.
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
-                let hint = if cfg!(target_os = "macos") {
-                    ""
-                } else {
-                    " Is it on your PATH?"
-                };
-                let _ = tx.unbounded_send(Event::Failed(format!(
-                    "Couldn't run offhand install ({err}).{hint}"
-                )));
-                return;
-            }
-        };
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        if let Some(stdout) = stdout {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Some(event) = parse(&line) else { continue };
-                if tx.unbounded_send(event).is_err() {
-                    return; // the window closed
-                }
-            }
-        }
-
-        // The reader ended, so the child has closed its stdout - either it
-        // finished or it failed. Only the exit status says which.
-        let status = child.wait();
-        let ok = matches!(status, Ok(status) if status.success());
-
-        if !ok {
-            let mut reason = String::new();
-            if let Some(mut stderr) = stderr {
-                use std::io::Read;
-                let _ = stderr.read_to_string(&mut reason);
-            }
-            // The first line, not the last. `offhand install` returns an anyhow
-            // error from `main`, so what reaches stderr is "Error: <what we
-            // said>" followed by a "Caused by:" chain - and taking the end of
-            // that put the innermost mechanical cause on screen ("The requested
-            // URL returned error: 416") in place of the sentence written for
-            // this exact situation.
-            let reason = reason
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches("Error:")
-                .trim()
-                .to_string();
-            let _ = tx.unbounded_send(Event::Failed(if reason.is_empty() {
-                "Download interrupted.".into()
-            } else {
-                reason
-            }));
-        }
+        let mut command = Command::new(crate::system::offhand_program());
+        command.args(["install", "--porcelain"]);
+        let result = run_installer(&mut command, |event| {
+            let _ = tx.unbounded_send(event);
+        });
+        let _ = tx.unbounded_send(result);
     });
 
     rx
+}
+
+fn run_installer(command: &mut Command, mut report: impl FnMut(Event)) -> Event {
+    let mut child = match command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return Event::Failed(format!("Couldn't run offhand install ({err}).")),
+    };
+
+    // Waiting for exit before draining diagnostics can block the installer
+    // on a full pipe. Only the first line belongs on screen.
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let reason = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        String::from_utf8_lossy(&bytes)
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("Error:")
+            .trim()
+            .to_owned()
+    });
+
+    let mut finished = false;
+    let stdout = child.stdout.take().expect("piped stdout");
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        match parse(&line) {
+            Some(Event::Finished) => finished = true,
+            Some(event) => report(event),
+            None => {}
+        }
+    }
+    let ok = child.wait().is_ok_and(|status| status.success());
+    let reason = reason.join().unwrap_or_default();
+    match (ok, finished) {
+        (true, true) => Event::Finished,
+        (true, false) => {
+            Event::Failed("Setup ended before confirming the download. Try again.".into())
+        }
+        (false, _) if !reason.is_empty() => Event::Failed(reason),
+        _ => Event::Failed("Download interrupted.".into()),
+    }
 }
 
 /// One protocol line. An unparseable line is skipped rather than treated as a
@@ -330,6 +315,9 @@ impl State {
     pub fn caption(&self) -> String {
         match self.failed() {
             Some(why) => why.to_string(),
+            None if self.phase == Phase::Done && !self.starting_daemon && !self.daemon_started => {
+                "Waiting for dictation to finish…".into()
+            }
             None if self.starting_daemon => "Starting Offhand…".to_string(),
             // The last thing on screen, and the reason the outro holds before
             // it runs. A repair that finds everything right is over in about a
@@ -344,6 +332,9 @@ impl State {
             // on disk it is the whole screen - checking every file's length
             // and hashing what claims to be right - and calling that a
             // download was why it read as a fault.
+            None if matches!(self.phase, Phase::Verifying(_)) && self.fetching => {
+                "Verifying the download…".into()
+            }
             None if !self.fetching => "Checking files".to_string(),
             None => "Downloading the speech model".to_string(),
         }
@@ -1000,6 +991,7 @@ mod closing_line {
         State {
             elapsed: FLOOR,
             phase: Phase::Done,
+            daemon_started: true,
             fetching,
             ..State::new()
         }
@@ -1034,5 +1026,36 @@ mod closing_line {
             ..done(true)
         };
         assert_eq!(broken.caption(), "no route to host");
+    }
+}
+
+#[cfg(test)]
+mod installer_exit {
+    use super::*;
+
+    fn run(script: &str) -> Event {
+        run_installer(Command::new("sh").args(["-c", script]), |event| {
+            assert!(!matches!(event, Event::Finished | Event::Failed(_)));
+        })
+    }
+
+    #[test]
+    fn completion_needs_both_the_marker_and_a_successful_exit() {
+        assert!(matches!(run("echo progress 100"), Event::Failed(_)));
+        assert!(
+            matches!(run("echo finished; echo 'Error: disk full' >&2; exit 1"), Event::Failed(reason) if reason == "disk full")
+        );
+        assert!(matches!(
+            run("echo progress 100; echo finished"),
+            Event::Finished
+        ));
+    }
+
+    #[test]
+    fn a_full_diagnostics_pipe_does_not_block_completion() {
+        assert!(matches!(
+            run("head -c 1048576 /dev/zero >&2; echo finished"),
+            Event::Finished
+        ));
     }
 }

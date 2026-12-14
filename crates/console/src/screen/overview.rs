@@ -16,10 +16,14 @@ impl Console {
         let (label, dot) = if needs_setup {
             ("Setup unfinished", ERR)
         } else {
-            activity_label(self.daemon.activity, self.daemon.reachable)
+            let editing = self.settings.effective_cleanup().needs_key();
+            activity_label(
+                self.daemon.activity,
+                if editing { self.daemon.reachable } else { None },
+            )
         };
         let mut header = row![
-            text("Overview").size(TITLE).color(FG),
+            heading("Home"),
             Space::new().width(Fill),
             pip(dot),
             Space::new().width(9),
@@ -43,6 +47,73 @@ impl Console {
         let active = this_week.iter().filter(|day| day.dictations > 0).count();
         let words = crate::history::words(this_week);
         let comparison = trend(words, crate::history::words(last_week));
+        let mut page = column![header, Space::new().height(theme::HEADER_GAP)];
+        if let Some(banner) = self.install_banner() {
+            page = page.push(banner).push(Space::new().height(20));
+        }
+        for (colour, note) in self.attention() {
+            page = page
+                .push(text(note).size(MICRO).color(colour))
+                .push(Space::new().height(10));
+        }
+        if let update::Status::Available(tag) = &self.update {
+            page = page
+                .push(
+                    row![
+                        text(format!("Offhand {tag} is available."))
+                            .size(LABEL)
+                            .color(ACCENT),
+                        Space::new().width(Fill),
+                        action_msg("View update", false, Message::ShowUpdates),
+                    ]
+                    .align_y(iced::Center),
+                )
+                .push(Space::new().height(16));
+        }
+        let first_use = self.entries.is_empty() && self.days.iter().all(|day| day.dictations == 0);
+        if first_use {
+            let cleanup = self.settings.effective_cleanup();
+            let shortcut = self.settings.shortcut_label();
+            let instruction = if self.settings.push_to_talk {
+                format!("Hold {shortcut} to talk. Release to insert your words.")
+            } else {
+                format!("Tap {shortcut} to talk. Tap again to insert your words.")
+            };
+            let banner = editorial::banner(
+                "Your first dictation",
+                format!("Click where you want to type. {instruction}"),
+                wide,
+                false,
+                editorial::Photo::Micro,
+            );
+            return scroll(page.push(column![
+                banner,
+                Space::new().height(20),
+                setting(
+                    "Writing style",
+                    if cleanup.needs_key() {
+                        "Audio stays here. Text and vocabulary go to OpenAI via OpenRouter."
+                    } else {
+                        cleanup.describe().1
+                    },
+                    text(cleanup.describe().0).size(LABEL).color(MUTED).into(),
+                ),
+                setting(
+                    "Keyboard shortcut",
+                    shortcut,
+                    action_msg("Settings", false, Message::Select(Section::Settings))
+                ),
+                setting(
+                    "History",
+                    "Your recent dictations are saved on this device.",
+                    action_msg(
+                        "View history",
+                        false,
+                        (!needs_setup).then_some(Message::Select(Section::History))
+                    )
+                ),
+            ]));
+        }
         let introduction =
             editorial::summary_banner(commas(words), comparison.0, width - CONTENT_RIGHT);
         let count = stat_tile(
@@ -83,22 +154,11 @@ impl Console {
                 .spacing(24)
                 .into()
         };
-        let mut page = column![header, Space::new().height(26)];
-        if let Some(banner) = self.install_banner() {
-            page = page.push(banner).push(Space::new().height(20));
-        }
-        for (colour, note) in self.attention() {
-            page = page
-                .push(text(note).size(MICRO).color(colour))
-                .push(Space::new().height(10));
-        }
         scroll(page.push(column![
             introduction,
-            Space::new().height(28),
+            Space::new().height(32),
             metrics,
-            Space::new().height(28),
-            card_rule(),
-            Space::new().height(24),
+            Space::new().height(44),
             calendar_card(&self.days),
         ]))
     }
@@ -150,9 +210,6 @@ impl Console {
         }
         if let Some(problem) = &self.daemon.problem {
             notes.push((ERR, problem.clone()));
-        }
-        if let update::Status::Available(tag) = &self.update {
-            notes.push((ACCENT, format!("{tag} is available to install.")));
         }
         notes
     }

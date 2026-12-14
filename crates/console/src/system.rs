@@ -209,6 +209,13 @@ pub enum Channel {
 }
 
 impl Channel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Experimental => "Experimental",
+        }
+    }
+
     pub fn suffix(self) -> &'static str {
         match self {
             Channel::Stable => "stable",

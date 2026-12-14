@@ -7,16 +7,17 @@ impl Console {
         let now = crate::history::now();
         let header = container(column![
             row![
-                text("History").size(TITLE).color(FG),
+                heading("History"),
                 Space::new().width(Fill),
-                text(format!("{} recent dictations", self.entries.len()))
+                text(plural(self.entries.len() as u32, "dictation"))
                     .size(MICRO)
                     .color(MUTED),
             ]
             .align_y(iced::Center),
             Space::new().height(10),
-            text("A record of your words.").size(BODY).color(MUTED),
-            Space::new().height(32),
+            text("Saved on this device. Edits marked OpenRouter send text and vocabulary for cleanup.")
+                .size(LABEL).color(MUTED),
+            Space::new().height(theme::HEADER_GAP),
         ])
         .padding([0.0, ENTRY_INSET])
         .width(Fill);
@@ -50,7 +51,7 @@ impl Console {
                         rows = rows.push(Space::new().height(28));
                     }
                     rows = rows.push(
-                        container(text(period).size(MICRO).color(FG))
+                        container(text(period).font(theme::SEMIBOLD).size(HEAD).color(FG))
                             .padding(iced::Padding::default().left(ENTRY_INSET).bottom(8)),
                     );
                     previous = period;
@@ -59,7 +60,6 @@ impl Console {
                     .entry_menu
                     .filter(|(open, _)| *open == index)
                     .map(|(_, menu)| (menu.lift(self.now), matches!(menu, Picker::Opening(_))));
-                let restyle = self.restyles.get(&entry.at);
                 rows = rows.push(entry_row(
                     entry,
                     index,
@@ -72,9 +72,9 @@ impl Console {
                             .entry_warmth(index)
                             .max(menu.map_or(0.0, |(lift, _)| lift)),
                         menu,
-                        restyle,
-                        reveal: restyle
-                            .and_then(|restyle| restyle.since)
+                        reveal: entry
+                            .restyle
+                            .since
                             .map_or(1.0, |since| progress(since, self.now, FADE)),
                     },
                 ));
