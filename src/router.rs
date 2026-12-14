@@ -21,67 +21,32 @@ use std::time::Duration;
 
 const API: &str = "https://openrouter.ai/api/v1";
 
-/// Everything about the editor that changes when the editor does. Swapping
-/// models is editing [`REFINE`] and rerunning `tests/refine.rs`; the console's
-/// About screen names the model as well, in `crates/console/src/screen/about.rs`.
-pub struct Model {
-    pub id: &'static str,
-    /// The only hosts allowed to serve it: an unlisted one is a different
-    /// machine with different arithmetic, and the prompt was measured on these.
-    /// OpenRouter enforces `only` even with fallbacks on - a request naming
-    /// only a host without the model is refused, not rerouted (2026-10-13) -
-    /// so `allow_fallbacks` stays at its default and fails over within the list.
-    /// A list because a newly released model can be rate-limited on any one
-    /// host (Haiku 5.5 was, on Anthropic and Azure, 2026-10-13); a host that
-    /// is not needed costs latency, since Vertex beside AI Studio doubled
-    /// Flash-Lite's p90 in the suite.
-    pub providers: &'static [&'static str],
-    pub reasoning: Reasoning,
-}
+// The latency and instruction-following tests apply to a particular host.
+// OpenRouter must not silently move a dictation to another provider.
+pub const REFINE: &str = "openai/gpt-6-luna";
 
-pub enum Reasoning {
-    /// `enabled: false` rather than `effort: "none"`, which OpenRouter
-    /// documents as rejected for Claude. Some models refuse both: Gemini 3.5
-    /// Flash-Lite answers "Reasoning is mandatory".
-    Off,
-    /// Thinking is paid for out of `max_tokens` and out of the dictation's
-    /// latency budget in `refine.rs`, so a level that thinks long ships the raw
-    /// transcript instead.
-    Effort(&'static str),
-}
-
-impl Reasoning {
-    fn request(&self) -> serde_json::Value {
-        match self {
-            Reasoning::Off => serde_json::json!({"enabled": false}),
-            Reasoning::Effort(level) => serde_json::json!({"effort": level}),
-        }
-    }
-}
-
-/// The editor used by both release channels.
-pub const REFINE: Model = Model {
-    id: "google/gemini-3.1-flash-lite",
-    providers: &["google-ai-studio"],
-    reasoning: Reasoning::Effort("minimal"),
-};
-
-/// Ask the editor to clean one dictation.
 pub fn chat(key: &str, system: &str, user: &str, timeout: Duration) -> Result<String> {
-    let body = serde_json::json!({
-        "model": REFINE.id,
-        // OpenRouter drops this for a model without one (Haiku 5.5 has none,
-        // checked 2026-10-13), so it stays for whichever model does.
+    let body = request(system, user);
+    parse_chat(&post(
+        key,
+        &format!("{API}/chat/completions"),
+        &body.to_string(),
+        timeout,
+    )?)
+}
+
+fn request(system: &str, user: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": REFINE,
         "temperature": 0,
         "max_tokens": 2048,
-        "reasoning": REFINE.reasoning.request(),
-        "provider": {"only": REFINE.providers},
+        "reasoning": {"effort": "none"},
+        "provider": {"only": ["openai"]},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-    });
-    parse_chat(&post(key, "/chat/completions", &body.to_string(), timeout)?)
+    })
 }
 
 /// The edited text, or why there isn't one.
@@ -125,10 +90,10 @@ fn error_message(reply: &serde_json::Value) -> Option<String> {
 
 /// One POST. Options on stdin, body in a private temporary file, so neither the
 /// key nor the dictation is visible in the process list.
-fn post(key: &str, path: &str, body: &str, timeout: Duration) -> Result<serde_json::Value> {
+fn post(key: &str, url: &str, body: &str, timeout: Duration) -> Result<serde_json::Value> {
     let scratch = scratch_file();
     write_private(&scratch, body.as_bytes()).context("staging the request")?;
-    let result = send(key, path, &scratch, timeout);
+    let result = send(key, url, &scratch, timeout);
     let _ = std::fs::remove_file(&scratch);
     result
 }
@@ -146,7 +111,7 @@ pub fn is_transport_failure(err: &anyhow::Error) -> bool {
     err.to_string().starts_with(UNREACHABLE_PREFIX)
 }
 
-fn send(key: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<serde_json::Value> {
+fn send(key: &str, url: &str, scratch: &Path, timeout: Duration) -> Result<serde_json::Value> {
     if key.is_empty()
         || !key
             .bytes()
@@ -155,18 +120,18 @@ fn send(key: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<serd
         bail!("Invalid OpenRouter key");
     }
     let mut child = Command::new("curl")
-        .args(["--silent", "--show-error", "-K", "-"])
+        .args(["-q", "--silent", "--show-error", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("curl is not installed")?;
+        .context("could not reach OpenRouter: could not start curl")?;
 
     // `-K -` takes one option per line. Values are quoted so a path with a
     // space survives; nothing here is attacker-controlled, and the key is the
     // whole reason this is not on the command line.
     let options = format!(
-        "url = \"{API}{path}\"\n\
+        "url = \"{url}\"\n\
          request = \"POST\"\n\
          header = \"Content-Type: application/json\"\n\
          header = \"Authorization: Bearer {key}\"\n\
@@ -189,7 +154,17 @@ fn send(key: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<serd
         .context("handing curl its options")?;
 
     let output = child.wait_with_output().context("running curl")?;
-    if !output.status.success() && output.stdout.is_empty() {
+    if output.status.code() == Some(22) {
+        // curl --fail-with-body still writes a reply on HTTP errors. Never
+        // accept an edit from one, even if its JSON looks like a success.
+        let message = serde_json::from_slice(&output.stdout)
+            .ok()
+            .as_ref()
+            .and_then(error_message)
+            .unwrap_or_else(|| "Request rejected".into());
+        bail!("OpenRouter refused the text: {message}");
+    }
+    if !output.status.success() {
         // curl's own diagnostics, which never contain the key: it went in on
         // stdin, and curl does not echo its config.
         let reason = String::from_utf8_lossy(&output.stderr);
@@ -217,6 +192,7 @@ fn send(key: &str, path: &str, scratch: &Path, timeout: Duration) -> Result<serd
 /// `Ok(false)` is a live answer that the key is bad. `Err` means no answer at
 /// all, which is a different thing to tell the user.
 pub fn key_accepted(key: &str, timeout: Duration) -> Result<bool> {
+    let url = format!("{API}/key");
     if key.is_empty()
         || !key
             .bytes()
@@ -225,16 +201,16 @@ pub fn key_accepted(key: &str, timeout: Duration) -> Result<bool> {
         bail!("Invalid OpenRouter key");
     }
     let mut child = Command::new("curl")
-        .args(["--silent", "--output", "/dev/null", "-K", "-"])
+        .args(["-q", "--silent", "--output", "/dev/null", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("curl is not installed")?;
+        .context("could not reach OpenRouter: could not start curl")?;
 
     // Same `-K -` handling as `send`: the key never reaches argv.
     let options = format!(
-        "url = \"{API}/key\"\n\
+        "url = \"{url}\"\n\
          header = \"Authorization: Bearer {key}\"\n\
          write-out = \"%{{http_code}}\"\n\
          max-time = {}\n",
@@ -284,12 +260,24 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(bytes)
+    if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_uses_the_benchmarked_route() {
+        let body = request("Clean up", "Hi");
+        assert_eq!(body["model"], "openai/gpt-6-luna");
+        assert_eq!(body["provider"]["only"], serde_json::json!(["openai"]));
+        assert_eq!(body["reasoning"]["effort"], "none");
+    }
 
     #[test]
     fn a_provider_error_is_reported_not_swallowed() {

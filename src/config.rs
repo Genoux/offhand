@@ -19,9 +19,7 @@ pub struct Config {
     /// Key combination that starts a dictation, held or tapped depending on
     /// `push_to_talk`.
     pub chord: super::hotkey::Chord,
-    /// Which GPU runs the refining model. `None` picks the roomiest discrete one,
-    /// which is right on every machine tested so far; an index is the escape hatch
-    /// for when it is not.
+    /// Accepted for older configs from the local editor.
     pub gpu: Option<usize>,
     /// Play the island's arrive and leave chimes. On by default: the island is
     /// silent feedback, and a dictation started over a full-screen window is
@@ -42,9 +40,7 @@ pub struct Config {
     /// Offhand moves its own capture stream and leaves everything else where it
     /// is. See `audio::Capture::set_source`.
     pub input_device: Option<String>,
-    /// OpenRouter API key. Every dictation is transcribed and refined through
-    /// OpenRouter, so without this Offhand has nothing to send audio to and the
-    /// hotkey can only report that.
+    /// Optional key for remote text cleanup.
     ///
     /// It lives in the config file like everything else, which means the file
     /// holds a billable credential. The daemon never writes the config; the
@@ -88,6 +84,10 @@ fn numbered(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
 }
 
 impl Config {
+    pub fn cleanup_credential(&self) -> Option<&str> {
+        self.openrouter_key.as_deref()
+    }
+
     /// How every `offhand` command reads the config: it starts.
     ///
     /// Complaints go to the journal, one line each, and whatever the file got
@@ -168,6 +168,8 @@ impl Config {
 
         match key {
             "push_to_talk" => config.push_to_talk = boolean(at, key, value)?,
+            // Experimental builds wrote this on every settings save.
+            "refine_model" => {}
             "cleanup" => {
                 config.cleanup = super::refine::Cleanup::parse(value).ok_or_else(|| {
                     anyhow::anyhow!("{at}: cleanup wants none, light or prompt, found {value:?}")

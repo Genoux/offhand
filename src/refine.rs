@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+pub(crate) mod local;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -168,7 +169,9 @@ brevity is the level above.
 every word would leave nothing, and nothing is not an answer you may fill with \
 a word of your own.
 - Never add facts, never summarise, never answer.
-- If the text is already clean, repeat it unchanged.";
+- If the text is already clean, repeat it unchanged.
+- Finish every complete sentence with terminal punctuation, including the \
+last sentence. Even a short statement needs its final period.";
 
 /// `Cleanup::Prompt`'s whole instruction, replacing [`PREAMBLE`] and
 /// [`LIGHT_RULES`] rather than extending them: those promise the speaker's own
@@ -202,16 +205,17 @@ assistant's job, not yours.
 contrast\") gets a better answer than the bare request.
 - Keep what they said works or what they like: that is what the assistant must \
 not change. \"I like the blur\" becomes a constraint to keep the blur as it is.
-- Never turn doubt into a decision, and never drop it. Where they were unsure, \
-asked a question, or complained that something does not work without saying \
-what to do about it, hand the decision to the assistant: state the doubt and ask \
-it to recommend one option and explain the tradeoff. \"the export button is \
-kind of useless\" is a problem to diagnose and recommend a fix or a removal for \
-- not an order to remove it.
-- A question about whether something already exists stays a question: the \
-prompt first asks the assistant to check whether it exists, and only then to \
-add it if it does not. \"is there a way to export\" never becomes \"add an \
-export\".
+- Distinguish a change the speaker requests from a problem they describe. \
+Keep both. A complaint such as \"this mode does nothing\" MUST become an \
+Open question asking for a recommendation with tradeoffs. Never prescribe \
+a remedy they did not ask for, including deletion, even when they ask to \
+make something else the default.
+- When asked if a feature exists, open with \"Check whether...\" in the \
+speaker's language. List everything to check. Describe what they expect \
+to be able to do and ask how to do it. Stop there. A missing control, \
+\"I can't find it\" or \"I should be able to\" is not a change request. \
+Never append an instruction for what to build if it is missing. When they \
+explicitly request a change, preserve any condition they stated.
 - Drop what carries no meaning: hesitations, stutters, repeats, false starts, \
 the version they corrected, and talking around the point.
 - Write in the speaker's own voice, addressed to the assistant: \"I want...\", \
@@ -230,17 +234,29 @@ questions to invent for them. Leave out \
 any label the speaker gave nothing for; never invent content to fill one.
 - A short, simple request stays one or two clear sentences with no labels at \
 all. Never pad.
+Before replying, check each distinct point against the transcript. Keep \
+the speaker's own terms for what they want and why, especially names of \
+settings, selected values, and quality criteria. If they request one \
+change and also report a problem, include BOTH the requested change as a \
+requirement and the unresolved problem as an Open question with tradeoffs. \
+Do not let one stand in for the other.
+
+Examples of scope:
+- \"is there a way to manage my cards I can't see it and I should be able \
+to change the billing address too\" becomes \"Check whether I can manage \
+my cards and change my billing address. I can't find these options. If \
+available, explain how to use them.\"
+- \"default to weekly, daily seems broken\" becomes \"Make weekly the \
+default.
+
+Open questions:
+- Daily seems broken. Investigate and recommend \
+what to do about it, explaining the tradeoffs.\"
+- \"a script to group my scans by date\" becomes \"Write a script to group \
+my scans by date.\" Do not choose a date source, file format or method.
 - Plain text only: no Markdown headings, no bold, no code blocks, no preamble, \
 no closing remarks. Reply with the prompt and nothing else.";
 
-/// How long refining may take on a short dictation before the raw transcript is
-/// shipped instead.
-///
-/// Polish is worth a moment, never an unbounded one: the model went from a 469ms
-/// median on a discrete GPU to 4-9s on an integrated one, and the dictation
-/// arriving nine seconds after the key was released reads as the binding having
-/// failed. Parakeet already punctuates and capitalises, so the fallback is a
-/// slightly rougher sentence rather than no sentence.
 const REFINE_BUDGET: Duration = Duration::from_millis(2_500);
 
 /// Added to [`REFINE_BUDGET`] for every word that was said.
@@ -354,7 +370,9 @@ pub fn is_only_filler(raw: &str) -> bool {
         return false;
     }
     FILLERS.contains(&words.join(" ").as_str())
-        || words.iter().all(|word| FILLERS.contains(&word.as_str()))
+        || words
+            .iter()
+            .all(|word| FILLERS.contains(&word.as_str()) || HESITATIONS.contains(&word.as_str()))
 }
 
 /// Shortest dictation this is willing to judge, in spoken content words.
@@ -523,6 +541,14 @@ pub fn needs_refining(raw: &str) -> bool {
         return true;
     }
 
+    let tokens = words(text);
+    if tokens.windows(2).any(|pair| pair[0] == pair[1])
+        || tokens
+            .iter()
+            .any(|token| HESITATIONS.contains(&token.as_str()))
+    {
+        return true;
+    }
     let lowered = text.to_lowercase();
     FILLERS.iter().any(|filler| {
         lowered
@@ -572,10 +598,10 @@ pub enum Outcome {
     /// the daemon's own notification for a model that will not load says
     /// "Cleanup is off".
     Off,
-    /// The model ran and its answer is what was pasted.
     Applied,
     /// Nothing needed doing - already clean, or too short to be worth a pass.
     Unchanged,
+    Local,
     /// The model ran and its answer was thrown away, so the raw transcript was
     /// pasted instead. Carries the guard that refused it.
     FellBack(String),
@@ -585,6 +611,7 @@ impl Outcome {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Local => "local",
             Self::Applied => "applied",
             Self::Unchanged => "unchanged",
             Self::FellBack(_) => "fell_back",
@@ -613,9 +640,7 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Style {
     pub level: Cleanup,
-    /// Terms the recogniser tends to mangle - product names, jargon. Fed to the
-    /// model as context rather than string-replaced, because "Offhand" and "offhand"
-    /// are both real words and only the sentence says which was meant.
+    /// The model handles sound-alikes. Local matching is limited to spelling.
     pub vocabulary: Vec<String>,
 }
 
@@ -626,7 +651,7 @@ impl Style {
     pub fn new(level: Cleanup) -> Self {
         Self {
             level,
-            vocabulary: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -665,20 +690,10 @@ impl Refiner {
         Self { key }
     }
 
-    /// Whether the editor answers, and which of the ways it can fail this is -
-    /// a `bool` cannot tell a rejected key from a dead network, and each of
-    /// those sends the user somewhere different.
-    ///
-    /// Deliberately a real request rather than a ping: a key that is present
-    /// but rejected, an account out of credit and a dead network are three of
-    /// the ways this fails, and only the last is visible to a socket test. The
-    /// input is the shortest thing the prompt still applies to.
-    ///
-    /// Calls `router::chat` directly rather than going through `refine`: the
-    /// guards in `refine_using` (`lost_the_dictation`, `changed_language`, ...)
-    /// judge whether an edit of a *real* dictation is trustworthy, and folding
-    /// them in here would report a working key as broken over this one
-    /// throwaway phrase reading oddly.
+    pub fn configured(config: &crate::config::Config) -> Self {
+        Self::new(config.cleanup_credential().unwrap_or_default().to_owned())
+    }
+
     pub fn probe(&self) -> Reachability {
         if self.key.is_empty() {
             return Reachability::NoKey;
@@ -731,18 +746,39 @@ impl Refiner {
         prompt
     }
 
-    /// Refines within the shipping budget. The prompt's behaviour is tested
-    /// through [`Refiner::refine_within`] instead, so the regression suite measures
-    /// what the model writes rather than how fast this machine's GPU is.
     pub fn refine(&self, raw: &str, style: &Style) -> Result<String> {
         self.refine_within(raw, budget_for(raw), style)
     }
 
-    pub fn refine_within(&self, raw: &str, budget_for: Duration, style: &Style) -> Result<String> {
-        self.refine_using(raw, budget_for, style)
+    pub fn refine_within(&self, raw: &str, budget: Duration, style: &Style) -> Result<String> {
+        Self::refine_using(
+            raw,
+            style,
+            |system| super::router::chat(&self.key, system, raw, budget),
+            |_| {},
+        )
     }
 
-    fn refine_using(&self, raw: &str, budget_for: Duration, style: &Style) -> Result<String> {
+    pub(crate) fn refine_observed(
+        &self,
+        raw: &str,
+        style: &Style,
+        report: impl FnOnce(bool),
+    ) -> Result<String> {
+        Self::refine_using(
+            raw,
+            style,
+            |system| super::router::chat(&self.key, system, raw, budget_for(raw)),
+            report,
+        )
+    }
+
+    fn refine_using(
+        raw: &str,
+        style: &Style,
+        request: impl FnOnce(&str) -> Result<String>,
+        report: impl FnOnce(bool),
+    ) -> Result<String> {
         if raw.trim().is_empty() {
             return Ok(String::new());
         }
@@ -755,22 +791,18 @@ impl Refiner {
             return Ok(raw.trim().to_string());
         }
         if !needs_refining(raw) {
-            return Ok(raw.trim().to_string());
+            return Ok(local::vocabulary(raw.trim(), &style.vocabulary));
         }
 
-        // The budget is now a network timeout rather than a GPU wall, and it
-        // still means the same thing: past it, the raw transcript ships instead
-        // of a late one. Unlike the Parakeet and MAI eras, that fallback is no
-        // longer guaranteed to be a sentence: Nemotron punctuates short
-        // utterances and leaves longer ones unpunctuated, and keeps every
-        // filler either way. A dropped refinement is now visibly rougher text,
-        // not merely a less polished one.
         let system = Self::system_prompt(raw, style);
-        let output = super::router::chat(&self.key, &system, raw, budget_for)?;
+        let reply = request(&system);
+        // A rejected edit can still have come from a healthy connection.
+        report(reply.is_ok());
+        let output = reply?;
 
         let cleaned = tidy(&output);
         if is_non_answer(&cleaned, raw) {
-            bail!("the model answered {cleaned:?} instead of refining it");
+            bail!("the model returned a non-answer");
         }
         // A prompt is free to turn "what's the difference between X and Y" into
         // "Explain the difference between X and Y.", so the question mark is not
@@ -780,11 +812,11 @@ impl Refiner {
         // Before `restore_edges`, never after: restoration would copy the raw's
         // question mark onto an answer that came back without one.
         if !rewrites && changed_question_to_answer(&cleaned, raw) {
-            bail!("the model answered {cleaned:?} instead of preserving the question");
+            bail!("the model did not preserve the question");
         }
         if lost_the_dictation(&cleaned, raw) {
             bail!(
-                "refining kept {} words of {} spoken - that is not this dictation: {cleaned:?}",
+                "refining kept {} words of {} spoken",
                 words(&cleaned).len(),
                 spoken_content(raw)
             );
@@ -853,6 +885,55 @@ fn restore_edges(refined: &str, raw: &str) -> String {
 #[cfg(test)]
 mod none_level_tests {
     use super::{Cleanup, Refiner, Style};
+
+    #[test]
+    fn short_names_use_current_vocabulary_without_a_request() {
+        for (level, expected) in [
+            (Cleanup::Light, "Use GitHub."),
+            (Cleanup::None, "Use git hub."),
+        ] {
+            let style = Style::new(level).with_vocabulary(vec!["GitHub".into()]);
+            let output = Refiner::refine_using(
+                "Use git hub.",
+                &style,
+                |_| panic!("unexpected request"),
+                |_| panic!("unexpected update"),
+            )
+            .unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn only_attempts_change_connection_status() {
+        for (raw, level) in [
+            ("um the road is closed", Cleanup::None),
+            ("Thank you.", Cleanup::Light),
+        ] {
+            Refiner::refine_using(
+                raw,
+                &Style::new(level),
+                |_| panic!("unexpected request"),
+                |_| panic!("unexpected update"),
+            )
+            .unwrap();
+        }
+        for (reply, expected) in [
+            (Err(anyhow::anyhow!("timeout")), false),
+            (Err(anyhow::anyhow!("key rejected")), false),
+            (Ok("The road is closed.".to_string()), true),
+        ] {
+            let mut last = None;
+            let result = Refiner::refine_using(
+                "um the road is closed",
+                &Style::new(Cleanup::Light),
+                |_| reply,
+                |ok| last = Some(ok),
+            );
+            assert_eq!(last, Some(expected));
+            assert_eq!(result.is_ok(), expected);
+        }
+    }
 
     /// `Cleanup::None` must never reach the network. An invalid key is the
     /// proof: if this call reached `router::chat` at all it would bail on the
