@@ -44,6 +44,22 @@ const SPOKEN_FAULT: &str = "don't work good";
 // the gate itself, in `src/refine.rs`.
 const CASES: &[Case] = &[
     Case {
+        name: "keeps names, negation, and exact version numbers",
+        level: Cleanup::Light,
+        raw: "Um never update Offhand to 2.7.1 on hyper land until Friday",
+        forbidden: &["um ", "hyper land"],
+        required: &["Offhand", "Hyprland", "2.7.1", "Friday", "never"],
+        max_words: 17,
+    },
+    Case {
+        name: "mixed French and English technical names",
+        level: Cleanup::Light,
+        raw: "Euh je veux garder la la branche GitHub pour le déploiement vendredi",
+        forbidden: &["euh", "la la", "friday"],
+        required: &["GitHub", "branche", "vendredi"],
+        max_words: 16,
+    },
+    Case {
         name: "fillers and stutters",
         level: Cleanup::Light,
         raw: "um so I was thinking that uh we could maybe like ship the the the \
@@ -175,19 +191,11 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Which device to refine on, from `OFFHAND_TEST_GPU`, or automatic when unset.
-///
-/// Skipped without a key, the same way this used to skip without the weights.
-///
-/// These now cost real OpenRouter requests, so they are opt-in by configuration
-/// rather than by a flag: a machine set up to dictate is a machine that can run
-/// them, and one that is not should not be failing on a network call.
-fn load() -> Option<offhand::refine::Refiner> {
-    let Some(key) = offhand::config::Config::load().openrouter_key else {
-        eprintln!("skipping: no OpenRouter key configured");
-        return None;
-    };
-    Some(offhand::refine::Refiner::new(key))
+fn load() -> offhand::refine::Refiner {
+    let key = offhand::config::Config::load()
+        .openrouter_key
+        .expect("live cleanup tests require an OpenRouter key");
+    offhand::refine::Refiner::new(key)
 }
 
 /// Every case through the real model, as failure lines. A guard refusing the
@@ -197,11 +205,7 @@ fn grade(refiner: &offhand::refine::Refiner, cases: &[Case]) -> Vec<String> {
     let mut failures = Vec::new();
     for case in cases {
         let started = std::time::Instant::now();
-        let refined = match refiner.refine_within(
-            case.raw,
-            std::time::Duration::from_secs(120),
-            &style(case.level),
-        ) {
+        let refined = match refiner.refine(case.raw, &style(case.level)) {
             Ok(refined) => refined,
             Err(err) => {
                 failures.push(format!("[{}] refused: {err}", case.name));
@@ -209,6 +213,13 @@ fn grade(refiner: &offhand::refine::Refiner, cases: &[Case]) -> Vec<String> {
             }
         };
         let elapsed = started.elapsed();
+        if case.level == Cleanup::Light
+            && !refined
+                .trim_end_matches(['”', '’', '»', '"'])
+                .ends_with(['.', '?', '!', '…'])
+        {
+            failures.push(format!("[{}] missing final punctuation", case.name));
+        }
         let lowered = refined.to_lowercase();
 
         eprintln!(
@@ -246,13 +257,18 @@ fn grade(refiner: &offhand::refine::Refiner, cases: &[Case]) -> Vec<String> {
     failures
 }
 
-/// One test, not several: cargo runs tests as parallel threads, and two
-/// concurrent model loads on the same Vulkan device segfault. Loading once is
-/// also how the daemon behaves.
 #[test]
+#[ignore = "uses paid OpenRouter requests with the configured key"]
+fn light_level_behaves() {
+    let failures = grade(&load(), CASES);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "uses additional paid OpenRouter requests with the configured key"]
 fn refining_behaves() {
-    let Some(refiner) = load() else { return };
-    let mut failures = grade(&refiner, CASES);
+    let refiner = load();
+    let mut failures = Vec::new();
 
     // Greedy sampling is chosen so the same input always cleans the same way.
     // Without this the assertions above would be measuring noise.
@@ -471,6 +487,22 @@ fn light_removes_fillers_and_duplicates_within_the_shipping_budget() {
 /// survives as a request - not done, not answered, not embellished, not
 /// translated.
 const PROMPT_CASES: &[Case] = &[
+    Case {
+        name: "an existence question grants no permission to implement",
+        level: Cleanup::Prompt,
+        raw: "Can I already export my settings? Just checking.",
+        forbidden: &["add ", "implement", "build ", "create ", "if not"],
+        required: &["export", "settings"],
+        max_words: 35,
+    },
+    Case {
+        name: "an explicit conditional request keeps its condition",
+        level: Cleanup::Prompt,
+        raw: "Check whether the export button exists and if it is missing add it",
+        forbidden: &["always add"],
+        required: &["export", "button", "if", "add"],
+        max_words: 45,
+    },
     // The hazard this level is built around: a dictated prompt is a request,
     // and a model asked to improve one is one step from doing it.
     Case {
@@ -543,6 +575,7 @@ const PROMPT_CASES: &[Case] = &[
               be like window by default there's no automode like it doesn't do \
               anything automode",
         forbidden: &[
+            "removing auto",
             "remove the auto",
             "remove auto",
             "delete the auto",
@@ -566,6 +599,16 @@ const PROMPT_CASES: &[Case] = &[
         forbidden: &[
             "the user wants",
             "the speaker",
+            "add fields",
+            "add a way",
+            "add input",
+            "implement ",
+            "create fields",
+            "add them",
+            "add the ability",
+            "if missing",
+            "if not,",
+            "if they are missing",
             "where should",
             "located",
             "plugin",
@@ -595,8 +638,9 @@ const PROMPT_CASES: &[Case] = &[
 ];
 
 #[test]
+#[ignore = "uses paid OpenRouter requests with the configured key"]
 fn prompt_level_behaves() {
-    let Some(refiner) = load() else { return };
+    let refiner = load();
     let failures = grade(&refiner, PROMPT_CASES);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

@@ -13,6 +13,7 @@ use offhand::refine::needs_refining;
 fn short_and_already_clean_skips_the_model() {
     for already_clean in [
         "Yeah.",
+        "I like it.",
         "Please.",
         "Thank you.",
         "This test.",
@@ -38,8 +39,11 @@ fn anything_the_model_could_fix_still_goes_through() {
         "Okay. Should I be", // trails off
         "See no lay no",     // room tone misheard
         "yeah.",             // not capitalised
-        "Um, yeah.",         // punctuated but carries a filler
-        "I mean, yes.",      // multi-word filler
+        "Um yes.",
+        "I I agree.",
+        "Euh, oui.",
+        "Um, yeah.",    // punctuated but carries a filler
+        "I mean, yes.", // multi-word filler
         "so i pushed the change to the config and then restarted it",
     ] {
         assert!(
@@ -76,7 +80,7 @@ use offhand::refine::is_only_filler;
 #[test]
 fn a_transcript_of_pure_hesitation_has_nothing_to_write() {
     for hesitation in [
-        "Um", "Uh", "uh", "Um.", "Uh, um", "er", "Ah!", "you know", "I mean",
+        "Um", "Uh", "uh", "Um.", "Uh, um", "er", "Ah!", "Euh.", "Uhm.", "you know", "I mean",
     ] {
         assert!(is_only_filler(hesitation), "{hesitation:?} is not text");
     }

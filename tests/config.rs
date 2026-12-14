@@ -393,3 +393,10 @@ fn modifier_only_shortcuts_are_valid_config() {
     Config::parse("hotkey = ctrl+shift\n").unwrap();
     Config::parse("hotkey = super+alt+shift\n").unwrap();
 }
+
+#[test]
+fn old_editor_preferences_are_ignored() {
+    let settings =
+        Config::parse("refine_model = google/gemini-3.1-flash-lite\ncleanup = none").unwrap();
+    assert_eq!(settings, Config::parse("cleanup = none").unwrap());
+}
