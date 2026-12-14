@@ -591,12 +591,13 @@ impl Capture {
             move |data: &[f32], _: &_| {
                 last_write.store(now_millis(), Ordering::Relaxed);
                 let Some(resampler) = resampler.as_mut() else {
+                    write_input(&live, &sink, &roll, data);
                     heard.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    return write_input(&live, &sink, &roll, data);
+                    return;
                 };
                 resampler.push(data, |converted| {
+                    write_input(&live, &sink, &roll, converted);
                     heard.fetch_add(converted.len() as u64, Ordering::Relaxed);
-                    write_input(&live, &sink, &roll, converted)
                 });
             },
             |err| eprintln!("stream error: {err}"),
@@ -918,8 +919,16 @@ impl Capture {
         Some(samples.get(offset..offset.checked_add(size)?)?.to_vec())
     }
 
+    pub(crate) fn tail_target(&self) -> u64 {
+        self.heard.load(Ordering::Relaxed).saturating_add(POST_ROLL)
+    }
+
     pub fn end(&self) -> Vec<f32> {
-        wait_for(&self.heard, POST_ROLL, POST_ROLL_CAP);
+        self.end_at(self.tail_target())
+    }
+
+    pub(crate) fn end_at(&self, target: u64) -> Vec<f32> {
+        wait_for(&self.heard, target, POST_ROLL_CAP);
         self.abandon()
     }
 
@@ -931,15 +940,14 @@ impl Capture {
     }
 }
 
-/// Blocks until `counter` has advanced by `by`, or `cap` elapses.
+/// A release may already have received its whole tail during debounce.
 ///
 /// Condition-based rather than a sleep of the same length, for the reason the
 /// ducker learned the hard way: a fixed wait is too long for a device that is
 /// already keeping up and too short for the one that is not. Returns whether
 /// the samples actually arrived, which only the tests read - a drain that times
 /// out still hands back everything that did land.
-fn wait_for(counter: &AtomicU64, by: u64, cap: Duration) -> bool {
-    let target = counter.load(Ordering::Relaxed) + by;
+fn wait_for(counter: &AtomicU64, target: u64, cap: Duration) -> bool {
     let deadline = Instant::now() + cap;
     while counter.load(Ordering::Relaxed) < target {
         if Instant::now() >= deadline {
@@ -1232,10 +1240,14 @@ mod drain_tests {
 
     /// Audio already delivered is not waited for twice.
     #[test]
-    fn nothing_to_wait_for_returns_at_once() {
-        let heard = AtomicU64::new(0);
+    fn debounce_already_delivered_the_tail() {
+        let heard = AtomicU64::new(14_000);
         let started = Instant::now();
-        assert!(wait_for(&heard, 0, Duration::from_secs(5)));
+        assert!(wait_for(
+            &heard,
+            10_000 + super::POST_ROLL,
+            Duration::from_secs(5)
+        ));
         assert!(started.elapsed() < Duration::from_millis(20));
     }
 }

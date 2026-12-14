@@ -7,10 +7,11 @@
 
 use crate::{
     audio, chime, config, duck, history, hotkey, inject, ipc, notify, overlay, refine, status, stt,
-    wav,
 };
 use anyhow::Result;
 use std::time::{Duration, Instant};
+
+mod worker;
 
 const STREAM_POLL: Duration = Duration::from_millis(40);
 
@@ -165,7 +166,7 @@ pub fn run(
     // first honest moment to tell a watching console the daemon is up.
     reporter.ready();
 
-    let (jobs, job_rx) = std::sync::mpsc::channel::<(Vec<f32>, StreamProgress)>();
+    let (jobs, job_rx) = std::sync::mpsc::channel::<Job>();
     let island = &overlay;
     let status = &reporter;
     // Both the job thread and the event loop read the live config, so they
@@ -176,58 +177,46 @@ pub fn run(
     let stream_progress: std::sync::Mutex<StreamProgress> =
         std::sync::Mutex::new(StreamProgress::default());
     let listening = std::sync::atomic::AtomicBool::new(true);
-    // Shared for the same reason the island is: the recording ends on the event
-    // loop, the island ends on the job thread, and the duck now ends with the
-    // island.
-    let held: Held = std::sync::Mutex::new(None);
+    let held = Held::default();
     let (engine, stream_progress, listening, held) = (&engine, &stream_progress, &listening, &held);
 
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            while let Ok((samples, mut done)) = job_rx.recv() {
-                let mut engine = engine.lock().expect("stt engine");
-                {
+            while let Ok(job) = job_rx.recv() {
+                let id = job.session.id;
+                let result = {
+                    let mut engine = engine.lock().expect("stt engine");
                     let mut progress = stream_progress.lock().expect("stream progress");
-                    progress.prepare_job(&mut done);
-                }
-                if let Err(err) = handle(*engine, &mut injector, samples, done, status, live) {
-                    // The console shows this until the next dictation lands, so
-                    // a failure the user would otherwise only find in the
-                    // journal has somewhere to appear. The notification is for
-                    // when the console isn't open, which is nearly always.
-                    //
-                    // The clipboard line is not a guess: inject() stages the
-                    // text before it touches the keyboard, so anything that
-                    // fails from there on leaves it recoverable with Ctrl+V.
+                    let mut job = job;
+                    progress.prepare_job(&mut job.progress);
+                    drop(progress);
+                    let result = worker::recognize(*engine, job, live);
+                    engine.release_weights();
+                    result
+                };
+                // A second take can stream while the first waits for the editor.
+                let result = match result {
+                    Ok(Some(take)) => {
+                        take.deliver(|text| injector.deliver(text), history::append, status, live)
+                    }
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(err.context("Could not transcribe audio")),
+                };
+                if let Err(err) = &result {
                     status.problem(err.to_string());
-                    // The island is already on screen and already the thing the
-                    // user is looking at, so it carries the failure itself
-                    // rather than only the sweep stopping and nothing being
-                    // said. The error goes in whole - it is what distinguishes
-                    // a model that would not load from a uinput permission -
-                    // and `say` elides whatever does not fit.
-                    island.say(format!("Dictation failed: {err}"));
-                    notify::failure(
-                        "Dictation failed",
-                        &format!(
-                            "Any text recognised is on your clipboard - press {}.",
-                            inject::PASTE_SHORTCUT
-                        ),
-                    );
-                    eprintln!("{err}");
+                    notify::failure("Dictation failed", &err.to_string());
+                    eprintln!("dictation failed: {err}");
                 }
-                engine.release_weights();
-                drop(engine);
-                // The island is showing the sweep until the text lands, error
-                // or not - a failed transcription must not leave it spinning.
-                // Sent even after a message: the island keeps the first ending
-                // it is given, so this closes an ordinary dictation and does
-                // not talk over one that has something to say.
+                // Finish balances Queued for every job. Only the latest owns
+                // the volume and can replace live bars with an error.
+                let mut current = held.lock().expect("presentation");
+                current.complete(id, || {
+                    if let Err(err) = result {
+                        island.say(err.to_string());
+                    }
+                    status.ready();
+                });
                 island.finish();
-                // The island is on its way out, so the music comes back up with
-                // it rather than a whole transcription earlier.
-                held.lock().expect("ducker").take();
-                status.ready();
             }
         });
 
@@ -300,18 +289,14 @@ pub fn run(
                     Err(_) => break,
                 },
             };
+            let received = Instant::now();
             let was_recording = session.is_some();
-            // Set by the paths where the user asked for a dictation and got
-            // nothing back. Distinct from a cancel, which they asked for.
-            // Hold or tap, read per event from the live config so switching
-            // the two in the console lands on the next press. It cannot be
-            // read once at startup: that is what used to make this setting
-            // need a restart.
-            let hold_to_talk = live.lock().expect("config").push_to_talk;
+            let hold_to_talk = session.as_ref().map_or_else(
+                || live.lock().expect("config").push_to_talk,
+                |active| active.hold_to_talk,
+            );
             let echo = last_tap.is_some_and(|at| at.elapsed() < hotkey::TAP_ECHO);
             let mut tapped = false;
-            // Ending a session drops its ducker, so other apps come back to volume
-            // as soon as recording stops rather than after transcription.
             let finished = match event {
                 // Tap to talk: the chord (and `offhand start`) is a switch.
                 // Release - including Hyprland's USR2 bind on the same chord -
@@ -326,13 +311,16 @@ pub fn run(
                         hotkey::TapAction::Finish => {
                             tapped = true;
                             hold_started.take();
-                            session.take().map(|s| s.finish(&capture))
+                            session
+                                .take()
+                                .map(|s| s.finish(&capture, capture.tail_target()))
                         }
                         hotkey::TapAction::Begin => {
                             hold_started = None;
                             tapped = begin(
                                 &capture,
                                 &mut session,
+                                hold_to_talk,
                                 live,
                                 &overlay,
                                 &reporter,
@@ -363,7 +351,9 @@ pub fn run(
                         tapped = true;
                         latch = hotkey::Latch::Off;
                         hold_started = None;
-                        session.take().map(|s| s.finish(&capture))
+                        session
+                            .take()
+                            .map(|s| s.finish(&capture, capture.tail_target()))
                     } else {
                         // A press while a session is already live is the physical
                         // chord catching up with an `offhand start`, or key repeat -
@@ -378,6 +368,7 @@ pub fn run(
                             if begin(
                                 &capture,
                                 &mut session,
+                                hold_to_talk,
                                 live,
                                 &overlay,
                                 &reporter,
@@ -405,6 +396,7 @@ pub fn run(
                         if begin(
                             &capture,
                             &mut session,
+                            hold_to_talk,
                             live,
                             &overlay,
                             &reporter,
@@ -431,7 +423,9 @@ pub fn run(
                     }
                     latch = hotkey::Latch::Off;
                     hold_started.take();
-                    session.take().map(|s| s.finish(&capture))
+                    session
+                        .take()
+                        .map(|s| s.finish(&capture, capture.tail_target()))
                 }
                 // A shortcut, not dictation - throw the audio away. Says so:
                 // a discard that logs nothing is a dictation that vanished.
@@ -444,7 +438,7 @@ pub fn run(
                     if let Some(session) = session.take() {
                         session.discard(&capture);
                         stream_progress.lock().expect("stream progress").clear();
-                        eprintln!("discarded: another key turned the hold into a shortcut");
+                        eprintln!("recording cancelled");
                     }
                     None
                 }
@@ -462,6 +456,9 @@ pub fn run(
                     // ahead and swallowing the pair keeps the same session -
                     // and the audio already in it - running straight through
                     // the blip instead.
+                    // Re-presses abandon this target. A genuine release
+                    // counts samples already received during the debounce.
+                    let tail = capture.tail_target();
                     let pressed_for = hold_started.map_or(held, |at| at.elapsed());
                     let settled = if session.is_some() {
                         settle_release(&mut latch, pressed_for, held, &incoming)
@@ -483,7 +480,7 @@ pub fn run(
                         // re-press: measured after it, every tap passed MIN_HOLD.
                         hold_started = None;
                         let total = pressed_for;
-                        match session.take().map(|s| s.finish(&capture)) {
+                        match session.take().map(|s| s.finish(&capture, tail)) {
                             Some(samples) if hotkey::was_long_enough(total) => Some(samples),
                             Some(_) => {
                                 stream_progress.lock().expect("stream progress").clear();
@@ -498,8 +495,6 @@ pub fn run(
                 }
             };
 
-            // Audio on its way to the model is only counted here. Whether it earns
-            // a sweep is decided in `handle`, once there is something to say.
             match (&finished, session.is_some(), was_recording) {
                 (Some(_), _, _) => {
                     overlay.queued();
@@ -512,7 +507,7 @@ pub fn run(
                 // of what happened.
                 (None, false, true) => {
                     overlay.cancel();
-                    held.lock().expect("ducker").take();
+                    held.lock().expect("presentation").ducker.take();
                     reporter.ready();
                 }
                 // Nothing started and nothing ended: a stray `offhand stop`, a
@@ -522,15 +517,20 @@ pub fn run(
                 (None, true, _) => {}
             }
 
-            if let Some(samples) = finished
-                && jobs
-                    .send((
+            if let Some((session, samples)) = finished {
+                let progress = stream_progress.lock().expect("stream progress").clone();
+                if jobs
+                    .send(Job {
+                        stopped: received,
+                        queued: Instant::now(),
+                        session,
                         samples,
-                        stream_progress.lock().expect("stream progress").clone(),
-                    ))
+                        progress,
+                    })
                     .is_err()
-            {
-                break;
+                {
+                    break;
+                }
             }
             if tapped {
                 last_tap = Some(Instant::now());
@@ -545,33 +545,82 @@ pub fn run(
     Ok(())
 }
 
-/// A recording in progress. Deliberately holds nothing: the ducker used to
-/// live here, which tied the volume of other apps to the life of the capture,
-/// and the capture is not what the user is looking at. See [`Held`].
-struct Session;
+struct Job {
+    stopped: Instant,
+    queued: Instant,
+    session: Session,
+    samples: Vec<f32>,
+    progress: StreamProgress,
+}
+
+struct Session {
+    id: u64,
+    hold_to_talk: bool,
+    cleanup: refine::Cleanup,
+    record_debug: bool,
+}
 
 impl Session {
-    fn finish(self, capture: &audio::Capture) -> Vec<f32> {
-        let samples = capture.end();
+    fn start(id: u64, hold_to_talk: bool, config: &config::Config) -> Self {
+        Self {
+            id,
+            hold_to_talk,
+            cleanup: if config.cleanup_credential().is_some() {
+                config.cleanup
+            } else {
+                refine::Cleanup::None
+            },
+            record_debug: config.record_debug,
+        }
+    }
+
+    // A later settings change can revoke permission but cannot grant
+    // network or debug recording access to audio already captured.
+    fn cleanup(&self, config: &config::Config) -> refine::Cleanup {
+        if config.cleanup == refine::Cleanup::None || config.cleanup_credential().is_none() {
+            refine::Cleanup::None
+        } else {
+            self.cleanup
+        }
+    }
+
+    fn debug_allowed(&self, config: &config::Config) -> bool {
+        self.record_debug && config.record_debug
+    }
+
+    fn finish(self, capture: &audio::Capture, target: u64) -> (Self, Vec<f32>) {
+        let samples = capture.end_at(target);
         capture.rest();
-        samples
+        (self, samples)
     }
 
     fn discard(self, capture: &audio::Capture) {
-        let _ = capture.abandon();
+        capture.abandon();
         capture.rest();
     }
 }
 
-/// The duck, parked between the end of a recording and the end of the island.
-///
-/// Other apps stay down for as long as the island is up, rather than only for
-/// as long as the microphone is open. Releasing the key used to bring the music
-/// straight back while the island was still on screen transcribing, so one
-/// gesture produced two separate endings a second apart. Dropping what is in
-/// here is what starts the fade back, and it is dropped where the island is
-/// told to leave - so the sound and the shape go together.
-type Held = std::sync::Mutex<Option<duck::Ducker>>;
+#[derive(Default)]
+struct Presentation {
+    latest: u64,
+    ducker: Option<duck::Ducker>,
+}
+
+impl Presentation {
+    fn claim(&mut self) -> u64 {
+        self.latest = self.latest.wrapping_add(1);
+        self.latest
+    }
+
+    fn complete(&mut self, id: u64, on_current: impl FnOnce()) {
+        if self.latest == id {
+            self.ducker.take();
+            on_current();
+        }
+    }
+}
+
+type Held = std::sync::Mutex<Presentation>;
 
 /// How often to check whether the duck has settled while waiting to open the
 /// mic. Cheap - just an atomic load - so this can be short without cost.
@@ -641,6 +690,7 @@ fn settle_release(
 fn begin(
     capture: &audio::Capture,
     slot: &mut Option<Session>,
+    hold_to_talk: bool,
     live: &Live,
     overlay: &overlay::Overlay,
     reporter: &status::Reporter,
@@ -649,24 +699,16 @@ fn begin(
     incoming: &std::sync::mpsc::Receiver<hotkey::Event>,
     latch: &mut hotkey::Latch,
 ) -> Option<Duration> {
-    let (ducking, hold_to_talk, sound, input_device) = {
+    let id = held.lock().expect("presentation").claim();
+    let (ducking, sound, input_device) = {
         let config = live.lock().expect("config");
-        (
-            config.ducking(),
-            config.push_to_talk,
-            config.sound,
-            config.input_device.clone(),
-        )
+        *slot = Some(Session::start(id, hold_to_talk, &config));
+        (config.ducking(), config.sound, config.input_device.clone())
     };
     // Before the island is asked for, since arming it is what makes the sound.
     // Read per dictation so the console's switch lands on the next chord rather
     // than the next restart, the same way the chord itself does.
     chime::set_enabled(sound);
-
-    capture.abandon();
-    // Ahead of the duck wait: the start latency of the input hides under the fade.
-    capture.resume();
-    stream_progress.lock().expect("stream progress").clear();
 
     // Up immediately so the key press is acknowledged, but armed rather than
     // listening: the microphone is not open until the ducking has settled, and
@@ -674,8 +716,10 @@ fn begin(
     // spins until there is something to hear.
     overlay.arm();
     reporter.listening();
+    capture.abandon();
+    capture.resume();
+    stream_progress.lock().expect("stream progress").clear();
     eprintln!("recording...");
-    *slot = Some(Session);
 
     // After the island is up, and outside the config lock: asking whether the
     // output can be lowered is a call into the audio system, and the key press
@@ -690,7 +734,8 @@ fn begin(
     // Inheriting also means the mic opens at once: the ramp already landed.
     let mut ducker = held
         .lock()
-        .expect("ducker")
+        .expect("presentation")
+        .ducker
         .take()
         .filter(|_| duck.is_some());
     if ducker.is_none()
@@ -746,7 +791,7 @@ fn begin(
         }
     }
 
-    *held.lock().expect("ducker") = ducker;
+    held.lock().expect("presentation").ducker = ducker;
 
     // Ducking used to happen *after* capture started, so the opening moments of
     // every recording held whatever was playing at full volume - and the
@@ -779,193 +824,51 @@ fn begin(
     None
 }
 
-// One dictation needs all of this, and every parameter is a distinct
-// collaborator rather than a field of some shared thing. Bundling them into a
-// context struct would move the list rather than shorten it.
-#[allow(clippy::too_many_arguments)]
-fn handle(
-    engine: &mut stt::Stt,
-    injector: &mut inject::Injector,
-    samples: Vec<f32>,
-    stream_progress: StreamProgress,
-
-    reporter: &status::Reporter,
-    live: &Live,
-) -> Result<()> {
-    // One read for the whole of this dictation, so a file change part-way
-    // through cannot refine the text but paste it with the other chord.
-    let (record_debug, cleanup, refiner) = {
-        let config = live.lock().expect("config");
-        (
-            config.record_debug,
-            config.cleanup,
-            refine::Refiner::new(config.openrouter_key.clone().unwrap_or_default()),
-        )
-    };
-    let spoken = samples.len() as f32 / audio::SAMPLE_RATE as f32;
-    let peak = audio::peak(&samples);
-    let rms = audio::rms(&samples);
-    let level = format!("peak {peak:.3} rms {rms:.4}");
-
-    let started = Instant::now();
-
-    // Only catches a dead capture. Room tone still transcribes to confident
-    // nonsense ("Uh", "See no lay no") and still gets pasted - see SILENCE_RMS
-    // for why that needs VAD rather than a louder threshold.
-    //
-    // Nobody spoke. Checked before recognition rather than after, because the
-    // recogniser is confident either way: room tone came back as "Oh" and "Yeah."
-    // and no threshold on how loud it was could tell those from a real "Yeah."
-    // What separates them is whether the level moved. See audio::sounds_like_speech.
-    if !audio::sounds_like_speech(&samples) {
-        eprintln!(
-            "({spoken:.1}s, {level}, no voice - skipped: swing {:.1}x)",
-            audio::swing(&samples)
-        );
-        return Ok(());
-    }
-
-    let mut streamed = stream_progress.processed > 0 && !stream_progress.failed;
-    let text = {
-        // Best-effort: a full disk must not lose the dictation. Naming uses a
-        // monotonic counter under a start-time root, so files sort by utterance
-        // and never collide across a single run.
-        if record_debug {
-            let dir = debug_recording_dir();
-            let n = next_recording_index();
-            if let Err(err) = wav::write_16k_mono(dir.join(format!("{n:04}_raw.wav")), &samples) {
-                eprintln!("record_debug: raw wav write failed: {err:#}");
-            }
-        }
-        if streamed {
-            match engine.finish_stream(&samples[stream_progress.processed..]) {
-                Ok(text) => text,
-                Err(err) => {
-                    streamed = false;
-                    eprintln!("stream finalisation failed, retrying full recording: {err}");
-                    engine.transcribe(samples)?
-                }
-            }
-        } else {
-            engine.transcribe(samples)?
-        }
-    };
-    let transcribed = started.elapsed();
-    let head = if streamed {
-        format!(
-            " ({:.1}s streamed)",
-            stream_progress.processed as f32 / audio::SAMPLE_RATE as f32
-        )
-    } else {
-        String::new()
-    };
-
-    if text.is_empty() {
-        eprintln!("({spoken:.1}s, {level}, nothing recognised)");
-        return Ok(());
-    }
-
-    // Held the key and hesitated. Pasting "Um" would be noise and sending it to
-    // the model produced worse - it deleted the filler and then answered "None."
-    if refine::is_only_filler(&text) {
-        eprintln!("({spoken:.1}s, {level}, only hesitation - skipped: {text:?})");
-        return Ok(());
-    }
-
-    // A refining failure must never cost the user their words, so the raw
-    // transcript stands in whenever the model errors or returns nothing.
-    //
-    // The style is read here, per dictation, for the same reason `cleanup` is:
-    // a word added in the console has to reach the next dictation, not the next
-    // restart. See `refine::Style`.
-    //
-    // `cleanup` is read live, so a change to it takes effect on the next
-    // dictation with nothing to load or tear down. At `Cleanup::None` the call
-    // below never leaves the machine - see the gate in `refine::refine_using`.
-    let (final_text, outcome) = match refiner.refine(&text, &refine::Style::current(cleanup)) {
-        Ok(refined) if refined.trim().is_empty() => {
-            eprintln!("refining returned nothing, using raw transcript");
-            (
-                text.clone(),
-                refine::Outcome::FellBack("came back empty".into()),
-            )
-        }
-        // The gates inside `refine` return the transcript untouched when
-        // there was nothing to do, which is a different thing to report
-        // than a pass that ran and changed nothing.
-        Ok(refined) if refined == text => (refined, refine::Outcome::Unchanged),
-        Ok(refined) => (refined, refine::Outcome::Applied),
-        Err(err) => {
-            eprintln!("refining failed ({err}), using raw transcript");
-            (text.clone(), refine::Outcome::FellBack(format!("{err}")))
-        }
-    };
-    let refined_at = started.elapsed();
-
-    injector.inject(&final_text)?;
-    // Injection is timed because it was once the largest term of the three and
-    // nothing pointed at it: a device probe on every paste, invisible in a total.
-    let injected = started.elapsed() - refined_at;
-
-    reporter.finished(status::Dictation {
-        text: final_text.clone(),
-        spoken,
-        paste_ms: injected.as_millis(),
-    });
-    // On disk as well as in the reporter: the console reads history from the
-    // file, so it is there before the daemon starts and survives it stopping.
-    history::append(history::Record {
-        text: &final_text,
-        raw: &text,
-        spoken,
-        paste_ms: injected.as_millis(),
-        at: history::now(),
-        outcome,
-        level: cleanup,
-    });
-
-    if final_text == text {
-        eprintln!(
-            "{spoken:.1}s{head} {level} -> {transcribed:?} stt, {injected:?} paste, {:?} total: {final_text}",
-            started.elapsed()
-        );
-    } else {
-        eprintln!(
-            "{spoken:.1}s{head} {level} -> {transcribed:?} stt, {:?} refine, {injected:?} paste, {:?} total\n  raw:   {text}\n  refined: {final_text}",
-            refined_at - transcribed,
-            started.elapsed()
-        );
-    }
-    Ok(())
-}
-
-/// Where `record_debug` dumps its A/B pairs. A fresh directory per daemon
-/// start (`recordings/{unix_ts}/`) keeps runs from interleaving in the same
-/// folder and makes it obvious which pair belongs to which session.
-fn debug_recording_dir() -> std::path::PathBuf {
-    use std::sync::OnceLock;
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        offhand_paths::recordings_dir().join(ts.to_string())
-    })
-    .clone()
-}
-
-/// Monotonic per-utterance index for filenames. Reset per daemon start
-/// alongside the directory, so pairs stay grouped inside their folder.
-fn next_recording_index() -> u32 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
 #[cfg(test)]
 mod streaming_tests {
-    use super::StreamProgress;
+    use super::{Presentation, Session, StreamProgress, config, refine::Cleanup};
+
+    #[test]
+    fn queued_work_cannot_gain_network_or_recording_access() {
+        let mut cfg = config::Config {
+            cleanup: Cleanup::None,
+            record_debug: false,
+            push_to_talk: true,
+            openrouter_key: Some("key".into()),
+            ..Default::default()
+        };
+        let first = Session::start(1, cfg.push_to_talk, &cfg);
+        cfg.cleanup = Cleanup::Light;
+        cfg.record_debug = true;
+        cfg.push_to_talk = false;
+        assert!(first.hold_to_talk);
+        assert_eq!(first.cleanup(&cfg), Cleanup::None);
+        assert!(!first.debug_allowed(&cfg));
+        let second = Session::start(2, cfg.push_to_talk, &cfg);
+        cfg.cleanup = Cleanup::Prompt;
+        assert_eq!(second.cleanup(&cfg), Cleanup::Light);
+        cfg.cleanup = Cleanup::None;
+        cfg.record_debug = false;
+        assert_eq!(second.cleanup(&cfg), Cleanup::None);
+        assert!(!second.debug_allowed(&cfg));
+        cfg.cleanup = Cleanup::Light;
+        cfg.openrouter_key = None;
+        assert_eq!(second.cleanup(&cfg), Cleanup::None);
+        let missing = Session::start(3, false, &cfg);
+        cfg.openrouter_key = Some("new".into());
+        assert_eq!(missing.cleanup(&cfg), Cleanup::None);
+    }
+
+    #[test]
+    fn only_the_latest_take_can_restore_volume_or_change_the_pill() {
+        let mut current = Presentation::default();
+        let a = current.claim();
+        let b = current.claim();
+        current.complete(a, || panic!("old completion reached the active recording"));
+        let mut finished = false;
+        current.complete(b, || finished = true);
+        assert!(finished);
+    }
 
     #[test]
     fn queued_recordings_cannot_reuse_another_recordings_decoder() {

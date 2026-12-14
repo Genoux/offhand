@@ -12,6 +12,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -371,7 +373,7 @@ fn trigger_name(key: KeyCode) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     Pressed,
-    /// Another key arrived while PTT was down, so this was a shortcut, not dictation.
+    /// Discard the recording on a shortcut, a lost keyboard or an explicit cancel.
     Cancelled,
     Released {
         held: Duration,
@@ -449,13 +451,16 @@ impl Latch {
 /// Probed with a letter rather than a modifier: compact and Apple boards drop the
 /// right-hand modifiers, so testing for one of those would skip a real keyboard.
 #[cfg(target_os = "linux")]
-fn keyboards() -> Vec<(std::path::PathBuf, Device)> {
+fn is_keyboard(device: &Device) -> bool {
+    device
+        .supported_keys()
+        .is_some_and(|keys| keys.contains(KeyCode::KEY_A))
+}
+
+#[cfg(target_os = "linux")]
+fn keyboards() -> Vec<(PathBuf, Device)> {
     evdev::enumerate()
-        .filter(|(_, device)| {
-            device
-                .supported_keys()
-                .is_some_and(|keys| keys.contains(KeyCode::KEY_A))
-        })
+        .filter(|(_, device)| is_keyboard(device))
         .collect()
 }
 
@@ -572,58 +577,8 @@ impl PttState {
     }
 }
 
-/// Spawn a reader per keyboard, feeding push-to-talk transitions into `events`.
-/// Shares the channel with the signal handler so the daemon has one input stream.
-/// `chord` is shared rather than owned so a rebinding in the console reaches
-/// the running daemon. The reader adopts it between holds - see
-/// [`PttState::retune`].
 #[cfg(target_os = "linux")]
-pub fn spawn(events: Sender<Event>, chord: std::sync::Arc<std::sync::Mutex<Chord>>) -> Result<()> {
-    let devices = keyboards();
-    if devices.is_empty() {
-        return Err(anyhow!(
-            "no readable keyboard found - open Offhand and choose Allow"
-        ));
-    }
-    eprintln!("push-to-talk: {}", chord.lock().expect("chord"));
-
-    for (path, device) in &devices {
-        crate::verbose!(
-            "watching {} ({})",
-            path.display(),
-            device.name().unwrap_or("?")
-        );
-    }
-
-    let (raw_tx, raw_rx) = channel();
-    for (_, mut device) in devices {
-        let raw_tx = raw_tx.clone();
-        std::thread::spawn(move || {
-            loop {
-                let Ok(batch) = device.fetch_events() else {
-                    return;
-                };
-                for event in batch {
-                    if event.event_type() != EventType::KEY {
-                        continue;
-                    }
-                    // 2 is autorepeat, which says nothing new about hold state.
-                    let pressed = match event.value() {
-                        0 => false,
-                        1 => true,
-                        _ => continue,
-                    };
-                    if raw_tx.send((KeyCode(event.code()), pressed)).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-    }
-
-    feed_ptt(raw_rx, events, chord);
-    Ok(())
-}
+pub use linux::spawn;
 
 /// Same contract as the evdev reader: the tap's key edges feed the one
 /// push-to-talk state machine.
@@ -631,20 +586,23 @@ pub fn spawn(events: Sender<Event>, chord: std::sync::Arc<std::sync::Mutex<Chord
 pub fn spawn(events: Sender<Event>, chord: std::sync::Arc<std::sync::Mutex<Chord>>) -> Result<()> {
     let raw_rx = macos::listen()?;
     eprintln!("push-to-talk: {}", chord.lock().expect("chord"));
-    feed_ptt(raw_rx, events, chord);
+    feed_ptt(raw_rx, events, chord, |state, (key, pressed)| {
+        state.apply(key, pressed)
+    });
     Ok(())
 }
 
 /// Turns raw key edges, from however many devices or taps, into [`Event`]s.
-fn feed_ptt(
-    raw_rx: Receiver<(KeyCode, bool)>,
+fn feed_ptt<T: Send + 'static>(
+    raw_rx: Receiver<T>,
     events: Sender<Event>,
-    chord: std::sync::Arc<std::sync::Mutex<Chord>>,
+    chord: Arc<Mutex<Chord>>,
+    mut apply: impl FnMut(&mut PttState, T) -> Option<Event> + Send + 'static,
 ) {
     WATCHING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
         let mut state = PttState::new(chord.lock().expect("chord").clone());
-        while let Ok((key, pressed)) = raw_rx.recv() {
+        while let Ok(input) = raw_rx.recv() {
             // Checked per event rather than on a timer: it is one comparison,
             // and it means a rebinding takes effect on the very next key
             // rather than at some interval after it was saved.
@@ -654,15 +612,13 @@ fn feed_ptt(
                     eprintln!("push-to-talk rebound: {wanted}");
                 }
             }
-            if blocks_paste(key) {
-                let mut observed = observed().lock().expect("observed modifiers");
-                if pressed {
-                    observed.insert(key);
-                } else {
-                    observed.remove(&key);
-                }
+            let event = apply(&mut state, input);
+            {
+                let mut modifiers = observed().lock().expect("observed modifiers");
+                modifiers.clear();
+                modifiers.extend(state.held.iter().copied().filter(|key| blocks_paste(*key)));
             }
-            if let Some(event) = state.apply(key, pressed) {
+            if let Some(event) = event {
                 crate::verbose!("push-to-talk: {event:?}");
                 if events.send(event).is_err() {
                     return;
@@ -761,12 +717,7 @@ fn discover_chord_paths() -> Vec<PathBuf> {
     let mut keyd = Vec::new();
     let mut others = Vec::new();
     for (path, device) in evdev::enumerate() {
-        // Probed with a letter, not KEY_D: the configured trigger may be any
-        // key, and requiring a specific one skipped real keyboards.
-        if !device
-            .supported_keys()
-            .is_some_and(|keys| keys.contains(KeyCode::KEY_A))
-        {
+        if !is_keyboard(&device) {
             continue;
         }
         if device
