@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Three commands answer most of it:
+On Linux, start with the daemon log.
 
 ```bash
 offhand logs          # what the daemon has been saying
@@ -12,34 +12,30 @@ offhand logs -f       # watch it live while you reproduce the problem
 before it can help. Set `record_debug = true` in `~/.config/offhand/config.toml`
 and Offhand keeps each dictation's audio, so you can see exactly what the
 recogniser heard and what refining did to it rather than guessing from the text
-that landed. It is off by default because the files add up.
+that landed. Audio is stored locally. A retry with cleanup enabled can send the transcript to OpenRouter.
 
-For more detail than the journal normally carries, run the daemon by hand:
+For a temporary diagnostic session, run the daemon by hand. **Debug output includes transcripts.**
 
 ```bash
 systemctl --user stop offhand.service
 OFFHAND_DEBUG=1 offhand daemon
 ```
 
-That turns on device enumeration, chord internals and llama.cpp's own output,
-all of which are silenced by default so `offhand logs` shows your dictations
-instead of a tensor dump.
+Stop the foreground daemon with Ctrl+C and run `systemctl --user start offhand.service` afterwards. Normal logs include timings and outcomes. Use History to read dictations.
 
 ## Nothing happens when I hold the key
 
 | Cause | Check | Fix |
 |---|---|---|
 | Daemon isn't running | `systemctl --user status offhand.service` | `systemctl --user start offhand.service` |
-| Keyboard not readable | `offhand logs` says *chord watcher disabled* | Open Offhand and choose **Allow** on Overview, or install `packaging/70-offhand.rules` into `/etc/udev/rules.d/` - no logout needed |
+| Keyboard not readable | `offhand logs` says *chord watcher disabled* | Open Offhand and choose **Allow** on Home, or install `packaging/70-offhand.rules` into `/etc/udev/rules.d/` - no logout needed |
 | Another app owns the chord | Your compositor's binds | Change `hotkey` in `config.toml` |
-| Held under half a second | `offhand logs` says *too short to be a deliberate hold* | Hold longer — the 500 ms floor is what stops a frustrated double-tap injecting a stray "Yeah." |
+| Held under 200 ms | `offhand logs` says *too short to be a deliberate hold* | Hold for at least 200 ms or double-tap for hands-free recording. |
 | Another key was pressed during the hold | *another key turned the hold into a shortcut* | Expected. Offhand assumes you meant the shortcut. |
 
 ## It recorded, but no text arrived
 
-**Your text is almost certainly on the clipboard.** Press Ctrl+V. Offhand stages
-the transcript on the clipboard *before* it tries to paste, so every failure
-after that point is recoverable.
+Check **History** first. A “clipboard only” row means Offhand staged the text but could not send the paste shortcut. Paste it manually if the clipboard is unchanged. For “paste failed”, copy the row from History. If both storage and clipboard access failed, Offhand says so. A sent shortcut cannot guarantee that the focused app accepted it.
 
 | Cause | Check | Fix |
 |---|---|---|
@@ -51,34 +47,27 @@ after that point is recoverable.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| *Offhand heard nothing* | The system default input is not the microphone you spoke into, or it is muted | Set the default source in your sound settings. Offhand follows the system default and nothing else — that is deliberate. |
-| *Offhand lost the microphone* | The device was unplugged or a Bluetooth headset dropped | Reconnect it, then `systemctl --user restart offhand.service` |
+| *Offhand heard nothing* | The system default input is not the microphone you spoke into, or it is muted | Check the selected input in Offhand and the system sound settings. |
+| *Offhand lost the microphone* | The device was unplugged or a Bluetooth headset dropped | Reconnect it and start a new recording. Offhand reopens a stalled input after three seconds without callbacks. |
 | Silence after a mic reconnect | The capture stream was torn down and rebuilt | Handled automatically. If it persists, restart the service. |
 | Names come out wrong | The recogniser has no idea what your project is called | Add the terms to `~/.config/offhand/vocabulary.txt`, one per line |
-| Vocabulary changes nothing | Vocabulary is applied by the refining model | It has no effect with `refine = false` or `--raw` |
+| Vocabulary changes nothing | Vocabulary is applied by the refining model | Choose Polish under Style. Check the connection under Settings → Support. |
 
 ## The text is unpunctuated
 
-Refining is off or its model is missing. `offhand logs` says *refining disabled* at
-startup. Run `offhand install`.
-
-Short utterances are skipped on purpose — "Yeah." needs no refining and running
-the model on it would only add latency.
+Open Style. To check the connection or see the models, select the question mark beside the Settings heading. Recognition runs locally. Off and a missing credential leave the transcript unchanged. Polish can make basic local edits during a connection failure. Look for **local polish** in History. Open the row menu to copy the original or retry Polish when the connection returns. Offhand skips a network request for short, already clean phrases.
 
 ## It's slow
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| ~13 s once, then fine | Vulkan recompiled its pipelines after the GPU choice changed | Expected. Don't chase it. |
-| Consistently 4–9 s | Refining landed on an integrated GPU | Set `gpu = <index>` in `config.toml`. `offhand logs` prints the card it chose. |
-| Slower than the log claims | Refining exceeded its deadline and the raw transcript shipped | Working as designed — a rougher sentence beats a nine-second wait |
+Run `offhand latency` for the last 100 timed paste shortcuts. Only successful sends count. Older records, failed sends and clipboard recovery are excluded. The timer starts when the daemon handles the stop event and ends when the shortcut has been sent. The receiving application may take longer to show the words.
 
-Check where the time actually goes rather than guessing: every dictation logs
-its own breakdown.
+- **Capture** includes release handling and the last microphone samples.
+- **Queue** includes waiting for earlier work and the recognition engine.
+- **Recognition** covers final processing after the hold.
+- **Cleanup** includes the editor request or local processing.
+- **Paste** includes clipboard preparation and any wait for held modifiers.
 
-```
-12.5s peak 0.985 rms 0.0581 -> 500ms stt, 501ms clean, 74ms paste, 1.07s total
-```
+Each column summarizes its own samples. Adding the stage medians will not necessarily give the total median. These numeric fields live in existing History rows and expire with them.
 
 ## It doesn't start with my session
 
