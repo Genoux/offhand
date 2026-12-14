@@ -124,7 +124,7 @@ pub fn sha256(path: &Path) -> Result<String> {
 /// Already correct on disk? Then it is done - this is what makes re-running
 /// `offhand install` cheap and makes a failed run resumable.
 fn is_installed(path: &Path, asset: &Asset) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.len() == asset.bytes)
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == asset.bytes)
         && sha256(path).is_ok_and(|hash| hash == asset.sha256)
 }
 
@@ -385,9 +385,7 @@ pub fn run_reported(report: &mut dyn FnMut(Event)) -> Result<()> {
 pub fn run() -> Result<()> {
     eprintln!("installing into {}", models_root().display());
     run_reported(&mut to_terminal)?;
-    eprintln!(
-        "\ndone. add an OpenRouter key in the console's Settings for the cleanup model, then `offhand daemon`."
-    );
+    eprintln!("\ndone. run `offhand daemon` to start dictating.");
     Ok(())
 }
 
@@ -409,7 +407,8 @@ pub fn damaged_in(root: &Path) -> Vec<&'static Asset> {
     SPEECH
         .iter()
         .filter(|asset| {
-            !std::fs::metadata(root.join(asset.dest)).is_ok_and(|meta| meta.len() == asset.bytes)
+            !std::fs::metadata(root.join(asset.dest))
+                .is_ok_and(|meta| meta.is_file() && meta.len() == asset.bytes)
         })
         .collect()
 }

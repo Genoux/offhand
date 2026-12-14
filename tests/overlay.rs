@@ -544,10 +544,6 @@ fn the_message_fits_the_surface() {
 /// The two ways a microphone gives nothing back, and the one way a quiet room
 /// must not be mistaken for either.
 ///
-/// The room-tone case is the whole reason this lives on the island rather than
-/// on the finished recording: it fires mid-hold, and firing on someone pausing
-/// to think would cut a real dictation short.
-///
 /// The two silences are told apart because they need opposite advice, and a
 /// single answer sent people to their mute button for an unplugged microphone.
 #[test]
@@ -628,33 +624,31 @@ fn a_message_too_long_for_the_surface_is_elided() {
 /// dictation there took the island away mid-thought and said the microphone was
 /// muted, which it was not.
 #[test]
-fn a_tap_session_is_never_ended_by_a_quiet_moment() {
+fn a_quiet_tap_session_does_not_earn_a_mute_warning() {
     let long = Duration::from_secs(60);
     assert!(
         !dead_line(false, Some(long)),
-        "a minute of quiet ended a tap session"
+        "a minute of quiet triggered a mute warning"
     );
     assert!(
         !dead_line(false, None),
-        "a tap session ended with the microphone delivering"
+        "a tap session warned with the microphone delivering"
     );
 }
 
-/// A hold is still cut short, because the user is talking into it and every
-/// second they are not told is a second of breath wasted on a dead line.
 #[test]
-fn a_hold_into_a_dead_line_is_still_stopped() {
+fn a_hold_warns_only_after_sustained_silence() {
     assert!(
         !dead_line(true, None),
-        "a hold ended while the microphone was still delivering"
+        "a hold warned while the microphone was still delivering"
     );
     assert!(
         !dead_line(true, Some(Duration::from_millis(200))),
-        "a hold ended on a pause far shorter than the dead-mic window"
+        "a hold warned on a pause far shorter than the dead-mic window"
     );
     assert!(
         dead_line(true, Some(Duration::from_secs(5))),
-        "a hold on a dead line was left running"
+        "a hold on a dead line gave no warning"
     );
 }
 

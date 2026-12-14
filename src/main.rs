@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use offhand::tray;
-use offhand::{audio, config, daemon, inject, install, ipc, refine, router, status, stt, wav};
+mod latency;
+use offhand::{audio, config, daemon, inject, install, ipc, refine, status, stt, wav};
 use std::time::{Duration, Instant};
 
 /// Audio that must be spoken before any of it is transcribed early. Long enough
@@ -22,7 +23,8 @@ COMMANDS
     check            Whether the speech model is whole
     inputs           List the microphones by the names `input_device` takes;
                      --default prints only the one the system would use
-    probe            Check the OpenRouter connection and model routes
+    probe            Check the OpenRouter connection
+    latency          Summarize recent stop-to-paste timings, without text
     logs [ARGS..]    The daemon's journal. Arguments go straight to journalctl,
                      so `offhand logs -f` and `offhand logs --since today` both work.
     retry [N]        Replay a saved dictation, counting back from the newest.
@@ -68,7 +70,7 @@ fn main() -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Before the config, and before the 640 MB speech model: asking what the
+    // Before the config, and before the speech model: asking what the
     // commands are should not depend on the tool being installed correctly.
     if wants_usage(&args) {
         print!("{USAGE}");
@@ -100,6 +102,7 @@ fn run() -> Result<()> {
     // stopped, `install` is what writes that file in the first place, and
     // `logs` is how you find out what a daemon that will not start is saying.
     match args.first().map(String::as_str) {
+        Some("latency") => return latency::report(),
         Some("start") => return ipc::send(ipc::START),
         Some("stop") => return ipc::send(ipc::STOP),
         Some("install") => {
@@ -196,11 +199,6 @@ fn run() -> Result<()> {
         return refine_stdin(&settings, level);
     }
 
-    // The key is what the models used to be: without it there is nothing to
-    // dictate to, and a daemon that starts anyway is one whose hotkey silently
-    // does nothing. Under systemd this notification is the difference between
-    // a unit that failed for a reason and one that never came up.
-    //
     // A missing key used to be fatal here, from when speech-to-text was also a
     // cloud request and a keyless Offhand could not transcribe a word. Recognition
     // is on-device now, so refusing to start makes the daemon crash-loop into
@@ -208,10 +206,10 @@ fn run() -> Result<()> {
     // `cleanup = none` needs nothing from the network at all. Said once at
     // startup instead, because a level above `none` will quietly paste raw
     // transcripts and the log is where that gets explained.
-    if matches!(command(&args), Some("daemon")) && settings.openrouter_key.is_none() {
+    if matches!(command(&args), Some("daemon")) && settings.cleanup_credential().is_none() {
         eprintln!(
-            "no OpenRouter key: dictation works, refining does not - \
-             every level pastes the raw transcript until a key is added"
+            "cleanup unavailable: dictation works, refining does not - \
+             every level pastes the raw transcript until cleanup is configured"
         );
     }
     // Bound before the daemon starts, not after it. The console shows
@@ -231,11 +229,11 @@ fn run() -> Result<()> {
         Some(path) if path.ends_with(".wav") => benchmark(&mut engine, path),
         Some("retry") => {
             let back = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            retry(&mut engine, back, settings.cleanup)
+            retry(&mut engine, back, &settings)
         }
         Some("daemon") => {
             // Shared so the file watcher can swap in new values while the
-            // daemon runs. Hold vs tap is read per event from that; --no-ptt
+            // daemon runs. Hold vs tap is read at the start of a recording. --no-ptt
             // is the one thing that still decides whether the watcher thread
             // exists at all.
             let live = std::sync::Arc::new(std::sync::Mutex::new(settings.clone()));
@@ -308,7 +306,7 @@ fn refine_stdin(settings: &config::Config, level: Option<&str>) -> Result<()> {
     };
     let mut raw = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
-    let refiner = refine::Refiner::new(settings.openrouter_key.clone().unwrap_or_default());
+    let refiner = refine::Refiner::configured(settings);
     println!("{}", refiner.refine(&raw, &refine::Style::current(level))?);
     Ok(())
 }
@@ -326,7 +324,7 @@ fn refine_stdin(settings: &config::Config, level: Option<&str>) -> Result<()> {
 /// recogniser three times: the transcript people actually receive has been
 /// through refining, so a retry that stopped at the raw text would answer a
 /// question nobody asked.
-fn retry(engine: &mut stt::Stt, back: usize, cleanup: refine::Cleanup) -> Result<()> {
+fn retry(engine: &mut stt::Stt, back: usize, settings: &config::Config) -> Result<()> {
     let takes = recorded_takes()?;
     let Some(raw_path) = takes.iter().rev().nth(back) else {
         bail!(
@@ -340,8 +338,8 @@ fn retry(engine: &mut stt::Stt, back: usize, cleanup: refine::Cleanup) -> Result
     let raw_text = engine.transcribe(wav::read_16k_mono(raw_path)?)?;
     println!("raw       {raw_text}");
 
-    let refiner = refine::Refiner::new(config::Config::load().openrouter_key.unwrap_or_default());
-    match refiner.refine(&raw_text, &refine::Style::current(cleanup)) {
+    let refiner = refine::Refiner::configured(settings);
+    match refiner.refine(&raw_text, &refine::Style::current(settings.cleanup)) {
         Ok(refined) => println!("refined   {refined}"),
         Err(err) => eprintln!("refining failed: {err}"),
     }
@@ -427,18 +425,16 @@ fn logs(args: &[String]) -> Result<()> {
 /// all read differently to somebody deciding what to do next, and only the
 /// last of those would be caught by a ping instead of a real request.
 fn probe(porcelain: bool) -> Result<()> {
-    let outcome = match config::Config::load().openrouter_key {
-        None => refine::Reachability::NoKey,
-        Some(key) => refine::Refiner::new(key).probe(),
-    };
+    let config = config::Config::load();
+    let outcome = refine::Refiner::configured(&config).probe();
     let (router, detail) = match outcome {
         refine::Reachability::NoKey => (
             if porcelain { "no-key" } else { "No key" }.to_string(),
-            "Add an OpenRouter key in Settings".to_string(),
+            "Text cleanup is not configured".to_string(),
         ),
         refine::Reachability::Accepted => (
             if porcelain { "accepted" } else { "Connected" }.to_string(),
-            router::REFINE.id.to_string(),
+            "OpenRouter".to_string(),
         ),
         refine::Reachability::Rejected(reason) => (
             if porcelain { "rejected" } else { "Rejected" }.to_string(),

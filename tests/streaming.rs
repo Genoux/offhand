@@ -69,10 +69,7 @@ fn fixture() -> (Vec<f32>, Stt) {
         .collect();
     let dir = std::env::var("OFFHAND_TEST_MODEL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join(".local/share/offhand/models/nemotron")
-        });
+        .unwrap_or_else(|_| offhand_paths::speech_model_dir());
     let stt = Stt::load(&dir).unwrap();
     (audio, stt)
 }

@@ -15,7 +15,7 @@
 
 use anyhow::Result;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -204,8 +204,7 @@ pub enum Silence {
     /// Buffers still arriving, every sample flat: a muted source, or one whose
     /// input is some device nobody is speaking into.
     Muted,
-    /// Nothing arriving at all since the hold opened. The stream is gone, and
-    /// no level can be measured because the samples it would need never came.
+    /// The stream never started or stopped sending samples during capture.
     Gone,
 }
 
@@ -235,14 +234,11 @@ impl Silence {
 /// produce its first real chunk.
 const DEAD_MIC: Duration = Duration::from_millis(1500);
 
-/// Whether a dictation should be ended because nothing is reaching the
-/// microphone.
-///
-/// Only a hold. A tap session is bounded by the toggle that started it - the
-/// user may sit quiet for as long as they like before they start speaking, and
-/// calling that a dead microphone says the app stopped listening when it had
-/// not. A hold is different: the key is down, so the user is talking into it,
-/// and a line that has delivered nothing since it opened is not stage fright.
+// Twice the measured 64 ms gap between healthy callbacks (AGENTS.md).
+// Let the voice fade well before a missing mic earns a toast.
+const STALE_WINDOW: Duration = Duration::from_millis(128);
+
+/// A tap session can sit quiet indefinitely. Only a hold earns a mute warning.
 pub fn dead_line(holding: bool, flat_for: Option<Duration>) -> bool {
     holding && flat_for.is_some_and(|flat| flat >= DEAD_MIC)
 }
@@ -387,29 +383,66 @@ pub fn fresh_window(heard: u64, since: u64) -> bool {
     heard.saturating_sub(since) >= WINDOW as u64
 }
 
-/// How the microphone gave nothing back this frame, from the same live monitor
-/// the bars are drawn from, or `None` if it gave something.
-///
-/// Two ways for a microphone to give nothing and both have to be caught. A
-/// muted source keeps delivering buffers that are all zero, which is `level`
-/// under [`crate::audio::SILENCE_RMS`]. A stream whose device went away stops
-/// delivering at all, which is `heard` standing still since the hold opened -
-/// and that one never reaches `level`, because the window waits on the very
-/// samples that stopped coming.
-///
-/// The distinction used to be collapsed into a bool, and the one message behind
-/// it told people to check their mute button for a microphone that had been
-/// unplugged.
-///
-/// `level` is None until a window of fresh samples has arrived: before that the
-/// ring still holds the room from before the keypress.
-pub fn silence(heard: u64, opened: u64, level: Option<f32>) -> Option<Silence> {
-    if !fresh_window(heard, opened) {
+/// Discard audio from before the keypress or the last interruption.
+pub fn silence(heard: u64, since: u64, level: Option<f32>) -> Option<Silence> {
+    if !fresh_window(heard, since) {
         return Some(Silence::Gone);
     }
     level
         .is_some_and(|rms| rms < crate::audio::SILENCE_RMS)
         .then_some(Silence::Muted)
+}
+
+struct MicFeedback {
+    holding: bool,
+    since: u64,
+    heard: u64,
+    advanced: Instant,
+    muted_since: Option<Instant>,
+}
+
+impl MicFeedback {
+    fn new(holding: bool, heard: u64, now: Instant) -> Self {
+        Self {
+            holding,
+            since: heard,
+            heard,
+            advanced: now,
+            muted_since: None,
+        }
+    }
+
+    fn observe<'a>(&mut self, now: Instant, heard: u64, window: &'a [f32]) -> &'a [f32] {
+        // The ring outlives the stream. Wait for a whole new window after a
+        // stall so the first partial buffer cannot replay the last syllable.
+        if now - self.advanced >= STALE_WINDOW {
+            self.since = self.heard;
+        }
+        if heard != self.heard {
+            self.heard = heard;
+            self.advanced = now;
+        }
+
+        let level = fresh_window(heard, self.since).then(|| crate::audio::rms(window));
+        match silence(heard, self.since, level) {
+            Some(Silence::Gone) => {
+                self.muted_since = None;
+                return &[];
+            }
+            Some(Silence::Muted) => {
+                self.muted_since.get_or_insert(now);
+            }
+            None => self.muted_since = None,
+        }
+        window
+    }
+
+    fn warning(&self, now: Instant) -> Option<Silence> {
+        if now - self.advanced >= DEAD_MIC {
+            return Some(Silence::Gone);
+        }
+        dead_line(self.holding, self.muted_since.map(|at| now - at)).then_some(Silence::Muted)
+    }
 }
 
 /// How many frequency bands the voice is split into. Fewer than there are
@@ -794,9 +827,7 @@ enum Command {
     /// the buttons that end it.
     Latch,
     Record {
-        /// Hold to talk. The island's life is the key's, so a line that has gone
-        /// dead ends it; in tap mode the toggle is what ends it and nothing else
-        /// may - see [`dead_line`].
+        /// Only a hold can earn a mute warning. See [`dead_line`].
         holding: bool,
     },
     /// The audio went to the worker: the key is up, so the bars stop answering
@@ -1410,28 +1441,10 @@ fn run(
     let mut analyzer = Analyzer::new();
     let mut window: Vec<f32> = Vec::with_capacity(WINDOW);
     let mut heights = [0.0f32; BAR_COUNT];
-    // Samples already in the ring when this hold began. None once a fresh
-    // window has arrived and the bars may follow the voice.
-    let mut born: Option<u64> = None;
-    // The same count, kept past the point `born` clears: a stream that has died
-    // is one whose count never moves, and that has to stay checkable for the
-    // whole hold rather than only until the bars wake up.
-    let mut opened = 0u64;
-    // When the microphone last gave anything, and which way it is giving
-    // nothing. None while it is delivering.
-    let mut flat_since: Option<(std::time::Instant, Silence)> = None;
+    let mut listening = None;
     let mut started = std::time::Instant::now();
     let mut transcribing = false;
     let mut arming = false;
-    // True only while the mic is actually open, so the bars stop answering the
-    // room the instant the key is up.
-    let mut listening = false;
-    // Hold to talk, carried from the command that opened the microphone. A tap
-    // session is the user's to end - see [`dead_line`].
-    let mut holding = true;
-    // Set while the microphone has been giving nothing for long enough to be
-    // worth saying so, and holding which silence it is. Said when the dictation
-    // ends, never into a live hold.
     let mut dead: Option<Silence> = None;
     let mut woke = std::time::Instant::now();
     // Last drawn size. The message waits on it to reach full before widening,
@@ -1465,10 +1478,8 @@ fn run(
             Ok(Command::Arm) => {
                 latched = false;
                 heights = [0.0; BAR_COUNT];
-                window.clear();
-                opened = monitor.heard();
-                born = Some(opened);
-                flat_since = None;
+                listening = None;
+                dead = None;
                 transcribing = false;
                 arming = true;
                 settling = false;
@@ -1493,18 +1504,14 @@ fn run(
             Ok(Command::Latch) => latched = true,
             Ok(Command::Record { holding: held }) => {
                 heights = [0.0; BAR_COUNT];
-                window.clear();
-                opened = monitor.heard();
-                born = Some(opened);
-                flat_since = None;
+                listening = Some(MicFeedback::new(held, monitor.heard(), Instant::now()));
+                dead = None;
                 transcribing = false;
                 settling = false;
                 // Waking from armed: the island is already up, so this is the
                 // moment the bars come alive and the user can speak.
                 let was_armed = arming;
                 arming = false;
-                listening = true;
-                holding = held;
                 // Only start a fresh bloom here for the unducked path, which
                 // never arms - it jumps straight to Record. An armed hold
                 // already started its bloom on the keypress; restarting it
@@ -1532,7 +1539,14 @@ fn run(
             // recognition has not run, so there may be nothing here at all.
             Ok(Command::Queued) => {
                 latched = false;
-                listening = false;
+                // Recheck on release in case the stream recovered between frames.
+                dead = listening.take().and_then(|mut mic| {
+                    let now = Instant::now();
+                    let heard = monitor.heard();
+                    monitor.window(&mut window, WINDOW);
+                    mic.observe(now, heard, &window);
+                    mic.warning(now)
+                });
                 transcribing = true;
                 // The crest starts at its own beginning, not partway through
                 // whatever the recording clock had reached.
@@ -1560,7 +1574,8 @@ fn run(
             // user saw that it did, and nothing is owed beyond that.
             Ok(Command::Cancel) => {
                 latched = false;
-                listening = false;
+                listening = None;
+                dead = None;
                 lifecycle.cancel();
                 ending.get_or_insert(Ending::Close);
             }
@@ -1568,7 +1583,8 @@ fn run(
             // widens into the message instead - see [`toast_grown`].
             Ok(Command::Say(message)) => {
                 latched = false;
-                listening = false;
+                listening = None;
+                dead = None;
                 lifecycle.cancel();
                 ending = Some(Ending::Say(message));
             }
@@ -1610,50 +1626,15 @@ fn run(
                 heights = [0.0; BAR_COUNT];
                 settling = false;
             }
-        } else if listening {
-            let ready = match born {
-                Some(since) if !fresh_window(monitor.heard(), since) => false,
-                Some(_) => {
-                    born = None;
-                    false
-                }
-                None => true,
-            };
-            if ready {
-                monitor.window(&mut window, WINDOW);
-                let measured = analyzer.bands(&window);
-                for (index, held) in heights.iter_mut().enumerate() {
-                    *held = smooth_bar(index, *held, bar_height(index, &measured));
-                }
-            }
-
-            let level = born.is_none().then(|| crate::audio::rms(&window));
-            match silence(monitor.heard(), opened, level) {
-                // The clock keeps running across a change of kind - a stream
-                // that goes away while muted is one unbroken silence - but the
-                // reason follows the latest read, which is the one the message
-                // has to be right about.
-                Some(reason) => {
-                    flat_since
-                        .get_or_insert((std::time::Instant::now(), reason))
-                        .1 = reason;
-                }
-                None => flat_since = None,
+        } else if let Some(mic) = &mut listening {
+            let heard = monitor.heard();
+            monitor.window(&mut window, WINDOW);
+            let measured = analyzer.bands(mic.observe(now, heard, &window));
+            for (index, held) in heights.iter_mut().enumerate() {
+                *held = smooth_bar(index, *held, bar_height(index, &measured));
             }
         }
 
-        // Nothing is reaching the microphone. Noted, not said: while the key is
-        // down the user is still making the gesture, and a box of text widening
-        // out of the island mid-hold answers a question they have not finished
-        // asking. It is delivered when the dictation ends - see [`DEAD_MIC`].
-        //
-        // Recomputed every frame rather than latched, so a line that comes back
-        // clears it: `flat_since` is reset the moment a real sample arrives.
-        if listening {
-            dead = flat_since
-                .filter(|(since, _)| dead_line(holding, Some(since.elapsed())))
-                .map(|(_, reason)| reason);
-        }
         grown = bloom(
             woke.elapsed().as_secs_f32(),
             leaving.map(|at| at.elapsed().as_secs_f32()),
@@ -1683,16 +1664,12 @@ fn run(
         {
             transcribing = false;
             settling = false;
-            match end {
-                Ending::Say(message) => toast = Some((std::time::Instant::now(), message)),
-                // The dead line spotted mid-hold, delivered now that the key is
-                // up. Whatever ended the dictation, this is the reason it had
-                // nothing to show for itself.
-                Ending::Close if dead.is_some() => {
-                    let reason = dead.take().expect("checked above");
-                    toast = Some((std::time::Instant::now(), reason.message().to_string()));
+            match (end, dead.take()) {
+                (Ending::Say(message), _) => toast = Some((Instant::now(), message)),
+                (Ending::Close, Some(reason)) => {
+                    toast = Some((Instant::now(), reason.message().to_string()));
                 }
-                Ending::Close => {
+                (Ending::Close, None) => {
                     crate::chime::hide();
                     leaving = Some(std::time::Instant::now());
                 }
@@ -1724,6 +1701,59 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_speech_fades_and_recovery_needs_a_fresh_window() {
+        let start = Instant::now();
+        let mut mic = MicFeedback::new(true, 0, start);
+        let mut analyzer = Analyzer::new();
+        let voice: Vec<_> = (0..WINDOW).map(|i| 0.3 * (0.2 * i as f32).sin()).collect();
+        let heard = WINDOW as u64;
+        let last = start + Duration::from_millis(32);
+        let mut height = 0.0;
+        for frame in 0..=200 {
+            let now = last + frame * FRAME;
+            let samples = mic.observe(now, heard, &voice);
+            let measured = analyzer.bands(samples);
+            height = smooth_bar(3, height, bar_height(3, &measured));
+            if frame == 10 {
+                assert!(height > 0.2, "a healthy callback gap flattened the voice");
+            }
+            assert_eq!(mic.warning(now), None);
+        }
+        assert!(height < SETTLED, "the last syllable was still visible");
+        let stalled = last + DEAD_MIC;
+        assert!(mic.observe(stalled, heard, &voice).is_empty());
+        assert_eq!(mic.warning(stalled), Some(Silence::Gone));
+
+        let resumed = stalled + FRAME;
+        assert!(mic.observe(resumed, heard + 128, &voice).is_empty());
+        assert_eq!(mic.warning(resumed), None);
+        assert_eq!(mic.observe(resumed + FRAME, heard * 2, &voice), voice);
+        assert_eq!(mic.warning(resumed + FRAME), None);
+    }
+
+    #[test]
+    fn flat_callbacks_are_distinct_from_a_missing_mic_on_stop() {
+        for holding in [false, true] {
+            let start = Instant::now();
+            let mut mic = MicFeedback::new(holding, 0, start);
+            let step = Duration::from_millis(32);
+            let mut heard = 0;
+            for i in 1..=60 {
+                heard += WINDOW as u64;
+                mic.observe(start + i * step, heard, &[0.0; WINDOW]);
+            }
+            let last = start + 60 * step;
+            assert_eq!(mic.warning(last), holding.then_some(Silence::Muted));
+            mic.observe(last + DEAD_MIC, heard, &[0.0; WINDOW]);
+            assert_eq!(mic.warning(last + DEAD_MIC), Some(Silence::Gone));
+
+            let resumed = last + DEAD_MIC + step;
+            mic.observe(resumed, heard + WINDOW as u64, &[0.046; WINDOW]);
+            assert_eq!(mic.warning(resumed), None);
+        }
+    }
 
     /// Where the toast actually put ink, as (left, right, top, bottom).
     fn ink(canvas: &Canvas, colour_floor: u8) -> (usize, usize, usize, usize) {

@@ -30,6 +30,19 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Injector;
 
+pub(crate) enum Failure {
+    Stage(anyhow::Error),
+    Paste(anyhow::Error),
+}
+
+impl Injector {
+    pub fn inject(&mut self, text: &str) -> anyhow::Result<()> {
+        self.deliver(text).map_err(|err| match err {
+            Failure::Stage(err) | Failure::Paste(err) => err,
+        })
+    }
+}
+
 /// What a clipboard looks like once it has been read out to be put back.
 #[cfg(target_os = "linux")]
 type Saved = Vec<MimeSource>;
@@ -269,11 +282,13 @@ impl Injector {
     /// modifiers are still down, an optional compositor route may deliver the
     /// chord without inheriting them - see [`compositor_paste`]. Without one,
     /// Offhand waits for the board to clear and uses its own keyboard as usual.
-    pub fn inject(&mut self, text: &str) -> Result<()> {
+    pub(crate) fn deliver(&mut self, text: &str) -> std::result::Result<(), Failure> {
         let generation = CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let saved = take_put_aside().unwrap_or_else(snapshot_clipboard);
 
-        let reads = selection::stage(text).context("staging text on the clipboard")?;
+        let reads = selection::stage(text)
+            .context("staging text on the clipboard")
+            .map_err(Failure::Stage)?;
 
         let terminal = detect_terminal_focus().unwrap_or(UNKNOWN_IS_NOT_A_TERMINAL);
         let chord = paste_keys(terminal);
@@ -285,7 +300,7 @@ impl Injector {
         let mut modifiers_clear = hotkey::wait_for_modifiers_released(Duration::ZERO);
         let mut chord_sent = Instant::now();
         match initial_paste_route(modifiers_clear) {
-            InitialPasteRoute::Portable => self.paste(&chord)?,
+            InitialPasteRoute::Portable => self.paste(&chord).map_err(Failure::Paste)?,
             InitialPasteRoute::CompositorRescue if compositor_paste(&chord) => {
                 // The compositor declared the shortcut's modifier mask
                 // explicitly, so physical modifiers do not affect delivery.
@@ -294,7 +309,7 @@ impl Injector {
             InitialPasteRoute::CompositorRescue => {
                 modifiers_clear = wait_out_held_modifiers();
                 chord_sent = Instant::now();
-                self.paste(&chord)?;
+                self.paste(&chord).map_err(Failure::Paste)?;
             }
         }
 

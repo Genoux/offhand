@@ -118,11 +118,8 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    /// Starts the listener thread. A failure here is reported and swallowed:
-    /// the daemon must still dictate on a machine where the socket cannot be
-    /// created, exactly as it still dictates without a refining model.
-    pub fn spawn() -> Self {
-        let reporter = Self {
+    pub(crate) fn detached() -> Self {
+        Self {
             state: Arc::new(Mutex::new(State {
                 activity: Activity::Starting,
                 problem: None,
@@ -131,8 +128,19 @@ impl Reporter {
                 words: 0,
                 clients: Vec::new(),
             })),
-        };
+        }
+    }
 
+    #[cfg(test)]
+    pub(crate) fn word_count(&self) -> usize {
+        self.state.lock().unwrap().words
+    }
+
+    /// Starts the listener thread. A failure here is reported and swallowed:
+    /// the daemon must still dictate on a machine where the socket cannot be
+    /// created, exactly as it still dictates without a refining model.
+    pub fn spawn() -> Self {
+        let reporter = Self::detached();
         let path = socket_path();
         // A socket left by a killed daemon would refuse to bind; nothing else
         // owns this path, so removing it is safe.
@@ -205,16 +213,38 @@ impl Reporter {
     /// A dictation landed. Clears any problem, since the thing evidently works.
     pub fn finished(&self, dictation: Dictation) {
         let mut state = self.state.lock().expect("status state");
-        state.reachable = Some(true);
         state.words += dictation.text.split_whitespace().count();
         state.recent.push_front(dictation);
         state.recent.truncate(RECENT);
         state.problem = None;
-        state.activity = Activity::Ready;
         state.broadcast();
     }
 }
 
 pub fn remove_socket() {
     let _ = std::fs::remove_file(socket_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_results_do_not_reset_connection_or_activity() {
+        let reporter = Reporter::detached();
+        reporter.listening();
+        for answered in [None, Some(false), Some(true)] {
+            if let Some(ok) = answered {
+                reporter.reachable(ok);
+            }
+            reporter.finished(Dictation {
+                text: "hello".into(),
+                spoken: 1.0,
+                paste_ms: 1,
+            });
+            let state = reporter.state.lock().unwrap();
+            assert_eq!(state.reachable, answered);
+            assert_eq!(state.activity, Activity::Listening);
+        }
+    }
 }

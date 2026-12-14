@@ -4,7 +4,7 @@
 //! is no focused-window lookup and no second chord to choose between.
 
 use super::{
-    CLIPBOARD_BUDGET, CLIPBOARD_GENERATION, CLIPBOARD_RESTORE_DELAY, KEY_DELAY, give_back,
+    CLIPBOARD_BUDGET, CLIPBOARD_GENERATION, CLIPBOARD_RESTORE_DELAY, Failure, KEY_DELAY, give_back,
     put_aside, take_put_aside, wait_out_held_modifiers, with_deadline,
 };
 use crate::hotkey;
@@ -52,23 +52,20 @@ impl Injector {
 
     /// Put `text` in the focused window by staging it on the pasteboard and
     /// sending Cmd+V, then hand the user's own pasteboard back.
-    pub fn inject(&mut self, text: &str) -> Result<()> {
+    pub(crate) fn deliver(&mut self, text: &str) -> std::result::Result<(), Failure> {
         let generation = CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let saved = take_put_aside().unwrap_or_else(snapshot);
-        let staged = stage(text)?;
+        let staged = stage(text).map_err(Failure::Stage)?;
 
-        // CGEventPost is silently refused without Accessibility, so ask first.
-        // After staging, so the daemon's "text is on your clipboard" promise
-        // holds; the user's old pasteboard is deliberately not restored here.
-        ensure!(
-            CGPreflightPostEventAccess(),
-            "macOS will not let offhand send keystrokes - grant Accessibility to the app running \
-             offhand in System Settings > Privacy & Security"
-        );
+        if !CGPreflightPostEventAccess() {
+            return Err(Failure::Paste(anyhow::anyhow!(
+                "Grant Accessibility to Offhand Agent in System Settings > Privacy & Security"
+            )));
+        }
 
         let modifiers_clear =
             hotkey::wait_for_modifiers_released(Duration::ZERO) || wait_out_held_modifiers();
-        send_paste()?;
+        send_paste().map_err(Failure::Paste)?;
 
         if !saved.is_empty() && modifiers_clear {
             put_aside(generation, saved);
