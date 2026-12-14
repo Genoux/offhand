@@ -113,6 +113,10 @@ fn subscription(state: &Console) -> Subscription<Message> {
     let mut subs = vec![
         daemon,
         iced::window::close_requests().map(Message::CloseRequested),
+        iced::event::listen_with(|event, _, _| {
+            matches!(event, iced::Event::Window(iced::window::Event::Focused))
+                .then_some(Message::RefreshSettings)
+        }),
     ];
 
     // Escape shuts the dialog. A modal you can only leave with the pointer is
@@ -277,7 +281,8 @@ enum Message {
     Select(Section),
     BannersAllocated(Vec<Result<iced::advanced::image::Allocation, iced::advanced::image::Error>>),
     PushToTalk(bool),
-    SettingsSaved(Result<(), String>),
+    RefreshSettings,
+    SettingsSaved(Result<settings::Settings, String>),
     CloseRequested(iced::window::Id),
     /// A cleanup card on the Style screen. Picking a level is the whole of that
     /// screen, so it saves immediately rather than behind a confirm.
@@ -383,7 +388,7 @@ struct Console {
     daemon: daemon::State,
     settings: settings::Settings,
     save_pending: bool,
-    save_dirty: bool,
+    pending_edits: Vec<settings::Edit>,
     closing_window: Option<iced::window::Id>,
     /// Set when a save fails, so a read-only config or a full disk is visible
     /// rather than a control that silently springs back.
@@ -475,7 +480,7 @@ impl Console {
     fn new() -> (Self, Task<Message>) {
         let entries = history::recent();
 
-        let settings = settings::Settings::load();
+        let settings = settings::Settings::load().unwrap_or_default();
         let health = system::startup_health();
         let first_run = model_is_broken(health);
         let cleanup_selection = settings::Cleanup::ALL.map(|level| {
@@ -495,7 +500,7 @@ impl Console {
                 daemon: daemon::State::default(),
                 settings,
                 save_pending: false,
-                save_dirty: false,
+                pending_edits: Vec::new(),
                 closing_window: None,
                 save_error: None,
                 service_error: None,
@@ -667,15 +672,54 @@ impl Console {
             .unwrap_or(0.0)
     }
 
+    fn sync_selection(&mut self) {
+        let now = std::time::Instant::now();
+        let level = self.settings.effective_cleanup();
+        for (index, item) in settings::Cleanup::ALL.into_iter().enumerate() {
+            self.cleanup_selection[index].set(if level == item { 1.0 } else { 0.0 }, now);
+            self.cleanup_hover[index].set(0.0, now);
+        }
+    }
+
+    fn refresh_settings(&mut self) {
+        if !self.save_pending {
+            match settings::Settings::load() {
+                Ok(latest) => self.accept_settings(latest),
+                Err(error) => self.save_error = Some(error.to_string()),
+            }
+        }
+    }
+
+    fn accept_settings(&mut self, latest: settings::Settings) {
+        if self.settings != latest {
+            self.settings = latest;
+            self.sync_selection();
+            for key in ["push_to_talk", "sound", "show_tray"] {
+                self.toggle_motion.remove(key);
+            }
+        }
+    }
+
+    fn edit(&mut self, edit: settings::Edit) -> Task<Message> {
+        self.settings.apply(&edit);
+        if matches!(edit, settings::Edit::Cleanup(_)) {
+            self.sync_selection();
+        }
+        self.pending_edits.push(edit);
+        self.persist()
+    }
+
     fn persist(&mut self) -> Task<Message> {
         if self.save_pending {
-            self.save_dirty = true;
             return Task::none();
         }
         self.save_pending = true;
-        let settings = self.settings.clone();
+        let edits = std::mem::take(&mut self.pending_edits);
         Task::perform(
-            async move { settings.save().map_err(|error| error.to_string()) },
+            async move {
+                settings::Settings::save(&settings::config_path(), &edits)
+                    .map_err(|error| error.to_string())
+            },
             Message::SettingsSaved,
         )
     }
@@ -1011,6 +1055,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_polish_card_can_reassert_polish_and_follow_an_external_change() {
+        use super::{settings::Cleanup, Console, Message};
+        let (mut console, _) = Console::new();
+        console.settings.cleanup_configured = true;
+        console.settings.cleanup = Cleanup::Light;
+        let mut external = console.settings.clone();
+        external.cleanup = Cleanup::Prompt;
+        console.accept_settings(external.clone());
+        assert_eq!(console.settings.effective_cleanup(), Cleanup::Prompt);
+        let settled = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(
+            console.cleanup_selection[Cleanup::Prompt as usize].value(settled),
+            1.0
+        );
+        let _ = console.update(Message::SetCleanup(Cleanup::Light));
+        let _ = console.update(Message::RefreshSettings);
+        assert_eq!(console.settings.effective_cleanup(), Cleanup::Light);
+        let saved = console.settings.clone();
+        let _ = console.update(Message::SettingsSaved(Ok(saved)));
+        assert!(console.update(Message::SetCleanup(Cleanup::Light)).units() > 0);
+    }
+
+    #[test]
     fn closing_waits_for_the_latest_settings_save() {
         use super::{Console, Message};
         let (mut console, _) = Console::new();
@@ -1019,11 +1086,24 @@ mod tests {
         assert_eq!(console.update(Message::Duck(20)).units(), 0);
         let window = iced::window::Id::unique();
         assert_eq!(console.update(Message::CloseRequested(window)).units(), 0);
-        assert!(console.update(Message::SettingsSaved(Ok(()))).units() > 0);
+        let mut first_save = console.settings.clone();
+        first_save.duck = 10;
+        assert!(
+            console
+                .update(Message::SettingsSaved(Ok(first_save)))
+                .units()
+                > 0
+        );
         assert!(console.save_pending);
         assert_eq!(console.closing_window, Some(window));
         assert_eq!(console.settings.duck, 20);
-        assert!(console.update(Message::SettingsSaved(Ok(()))).units() > 0);
+        let final_save = console.settings.clone();
+        assert!(
+            console
+                .update(Message::SettingsSaved(Ok(final_save)))
+                .units()
+                > 0
+        );
         assert!(!console.save_pending);
         assert!(console.closing_window.is_none());
     }
