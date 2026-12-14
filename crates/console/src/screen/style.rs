@@ -104,7 +104,7 @@ impl Console {
             button(container(body).padding(20).width(Fill))
                 .padding(0)
                 .width(Fill)
-                .on_press_maybe((!chosen && !locked).then_some(Message::SetCleanup(level)))
+                .on_press_maybe((!locked).then_some(Message::SetCleanup(level)))
                 .style(move |_, status| button::Style {
                     background: Some(Background::Color(if status == button::Status::Pressed {
                         mix(base, ACCENT, 0.035)

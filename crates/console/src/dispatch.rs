@@ -5,6 +5,7 @@
 //! ordering assumptions - a save that must land before a reload, a setup step
 //! that must not run twice - which are far easier to check in one list.
 
+use crate::settings::Edit;
 use crate::*;
 use iced::Task;
 
@@ -64,6 +65,7 @@ impl Console {
                 self.now = std::time::Instant::now();
                 self.page_motion.reveal();
             }
+            Message::RefreshSettings => self.refresh_settings(),
             Message::ShowUpdates | Message::Select(_) => {
                 let (section, offset) = if let Message::Select(section) = message {
                     (section, iced::widget::scrollable::RelativeOffset::START)
@@ -74,6 +76,9 @@ impl Console {
                     )
                 };
                 self.cancel_chord_capture();
+                if matches!(section, Section::Style | Section::Settings) {
+                    self.refresh_settings();
+                }
                 if self.section != section && self.banners_ready {
                     self.now = std::time::Instant::now();
                     self.page_motion.reveal();
@@ -163,8 +168,21 @@ impl Console {
             }
             Message::SettingsSaved(result) => {
                 self.save_pending = false;
-                self.save_error = result.err();
-                if std::mem::take(&mut self.save_dirty) {
+                match result {
+                    Ok(latest) => {
+                        self.save_error = None;
+                        if self.pending_edits.is_empty() {
+                            self.accept_settings(latest);
+                        }
+                    }
+                    Err(error) => {
+                        self.save_error = Some(error);
+                        if self.pending_edits.is_empty() {
+                            self.refresh_settings();
+                        }
+                    }
+                }
+                if !self.pending_edits.is_empty() {
                     return self.persist();
                 }
                 if std::mem::take(&mut self.restart_pending) && self.save_error.is_none() {
@@ -186,20 +204,13 @@ impl Console {
             }
             Message::PushToTalk(on) => {
                 self.animate_toggle("push_to_talk", self.settings.push_to_talk, on);
-                self.settings.push_to_talk = on;
-                return self.persist();
+                return self.edit(Edit::PushToTalk(on));
             }
             Message::SetCleanup(level) => {
                 if level.needs_key() && !self.settings.cleanup_configured {
                     return Task::none();
                 }
-                self.settings.cleanup = level;
-                let now = std::time::Instant::now();
-                for (index, item) in settings::Cleanup::ALL.into_iter().enumerate() {
-                    self.cleanup_selection[index].set(if level == item { 1.0 } else { 0.0 }, now);
-                    self.cleanup_hover[index].set(0.0, now);
-                }
-                return self.persist();
+                return self.edit(Edit::Cleanup(level));
             }
             Message::HistoryLoaded(entries, days) => {
                 self.history_pending = false;
@@ -332,13 +343,11 @@ impl Console {
             }
             Message::Sound(on) => {
                 self.animate_toggle("sound", self.settings.sound, on);
-                self.settings.sound = on;
-                return self.persist();
+                return self.edit(Edit::Sound(on));
             }
             Message::ShowTray(on) => {
                 self.animate_toggle("show_tray", self.settings.show_tray, on);
-                self.settings.show_tray = on;
-                let saved = self.persist();
+                let saved = self.edit(Edit::ShowTray(on));
                 return if on {
                     Task::batch([
                         saved,
@@ -354,16 +363,14 @@ impl Console {
                 }
             }
             Message::Duck(value) => {
-                self.settings.duck = value;
-                return self.persist();
+                return self.edit(Edit::Duck(value));
             }
             Message::InputDevice(name) => {
-                self.settings.input_device = name;
                 // Fades out rather than snapping: the row behind updates on the
                 // same frame, so the dialog leaving is what shows the choice
                 // landing instead of hiding it.
                 self.close_picker();
-                return self.persist();
+                return self.edit(Edit::InputDevice(name));
             }
             Message::PickInput => {
                 self.picking_input = Some(Picker::Opening(std::time::Instant::now()));
@@ -508,9 +515,8 @@ impl Console {
             }
             Message::ResetChord => {
                 self.cancel_chord_capture();
-                self.settings.hotkey = settings::DEFAULT_HOTKEY.to_string();
                 self.chord_error = None;
-                return self.persist();
+                return self.edit(Edit::Hotkey(settings::DEFAULT_HOTKEY.to_string()));
             }
             Message::CancelCapture => self.cancel_chord_capture(),
             Message::Captured(id, captured) => {
@@ -520,8 +526,7 @@ impl Console {
                 self.cancel_chord_capture();
                 match captured {
                     Ok(Some(chord)) => {
-                        self.settings.hotkey = chord;
-                        return self.persist();
+                        return self.edit(Edit::Hotkey(chord));
                     }
                     Ok(None) => {}
                     Err(error) => self.chord_error = Some(error),

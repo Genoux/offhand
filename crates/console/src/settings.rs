@@ -185,7 +185,29 @@ impl Default for Settings {
     }
 }
 
+pub enum Edit {
+    PushToTalk(bool),
+    Cleanup(Cleanup),
+    Sound(bool),
+    ShowTray(bool),
+    Duck(u32),
+    Hotkey(String),
+    InputDevice(Option<String>),
+}
+
 impl Settings {
+    pub fn apply(&mut self, edit: &Edit) {
+        match edit {
+            Edit::PushToTalk(on) => self.push_to_talk = *on,
+            Edit::Cleanup(level) => self.cleanup = *level,
+            Edit::Sound(on) => self.sound = *on,
+            Edit::ShowTray(on) => self.show_tray = *on,
+            Edit::Duck(value) => self.duck = *value,
+            Edit::Hotkey(chord) => self.hotkey.clone_from(chord),
+            Edit::InputDevice(name) => self.input_device.clone_from(name),
+        }
+    }
+
     pub fn shortcut_label(&self) -> String {
         self.hotkey
             .split('+')
@@ -208,10 +230,8 @@ impl Settings {
         }
     }
 
-    pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
-            .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+    pub fn load() -> std::io::Result<Self> {
+        crate::storage::read(&config_path()).map(|text| Self::parse(&text))
     }
 
     /// A missing or malformed value keeps the default rather than failing: the
@@ -255,13 +275,21 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    pub fn save(path: &std::path::Path, edits: &[Edit]) -> std::io::Result<Self> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing config directory"))?;
+        std::fs::create_dir_all(parent)?;
+        // Atomic saves replace the file, so windows must lock the stable directory instead.
+        let directory = std::fs::File::open(parent)?;
+        directory.lock()?;
+        let existing = crate::storage::read(path)?;
+        let mut latest = Self::parse(&existing);
+        for edit in edits {
+            latest.apply(edit);
         }
-        let existing = crate::storage::read(&path)?;
-        crate::storage::write(&path, &self.render(&existing))
+        crate::storage::write(path, &latest.render(&existing))?;
+        Ok(latest)
     }
 
     /// Apply our values onto `existing`, editing the lines that set a key we
@@ -355,6 +383,21 @@ fn setting_key(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_window_does_not_undo_the_first_windows_style() {
+        let root = std::env::temp_dir().join(format!("offhand-style-{}", std::process::id()));
+        let path = root.join("config.toml");
+        let sound = Edit::Sound(false);
+        Settings::save(&path, &[Edit::Cleanup(Cleanup::Prompt)]).unwrap();
+        let latest = Settings::save(&path, &[sound]).unwrap();
+        assert_eq!(latest.cleanup, Cleanup::Prompt);
+        Settings::save(&path, &[Edit::Cleanup(Cleanup::Light)]).unwrap();
+        let saved = Settings::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(saved.cleanup, Cleanup::Light);
+        assert!(!saved.sound);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn saving_drops_legacy_editor_preferences() {
