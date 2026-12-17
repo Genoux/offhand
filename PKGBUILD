@@ -1,6 +1,6 @@
 # Maintainer: John Barry
 pkgname=offhand
-pkgver=0.8.1
+pkgver=0.9.1
 pkgrel=1
 pkgdesc="Voice dictation daemon with a local speech model and a system tray console"
 arch=('x86_64')
@@ -19,7 +19,7 @@ replaces=('flow')
 conflicts=('flow')
 install=offhand.install
 source=("https://github.com/Genoux/offhand/releases/download/v${pkgver}/offhand-v${pkgver}-${CARCH}-linux.tar.gz")
-sha256sums=('a9bc82316f1fae8893ae3de3c1adc79670f59536215b7ffc9a66d205000fcee2')
+sha256sums=('6c3d6de55c5c52c3fcbb9cd99f6a32a2568b596227c5ee7d0a853682e7e6c39f')
 
 package() {
 	local srcname="offhand-v${pkgver}-${CARCH}-linux"
