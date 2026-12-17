@@ -102,6 +102,7 @@ jobs:
           cp target/release/offhand "$name/bin/"
           cp crates/console/target/release/offhand-console "$name/bin/"
           cp -r packaging "$name/"
+          test -s "$name/packaging/70-offhand.rules"
           cp README.md TROUBLESHOOTING.md LICENSE "$name/"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

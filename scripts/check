@@ -18,6 +18,9 @@ cargo clippy --manifest-path crates/console/Cargo.toml --all-targets -- -D warni
 
 # The desktop entry is product surface and nothing else compiles it.
 desktop-file-validate packaging/offhand-console.desktop
+if command -v makepkg >/dev/null; then
+  makepkg --printsrcinfo | cmp - .SRCINFO
+fi
 python3 tests/packaging_channels.py
 python3 tests/packaging_get.py
 for script in packaging/get.sh packaging/install.sh packaging/uninstall.sh packaging/macos/install.sh \

@@ -1,6 +1,6 @@
 pkgbase = offhand
 	pkgdesc = Voice dictation daemon with a local speech model and a system tray console
-	pkgver = 0.4.1
+	pkgver = 0.9.1
 	pkgrel = 1
 	url = https://github.com/Genoux/offhand
 	install = offhand.install
@@ -12,7 +12,7 @@ pkgbase = offhand
 	optdepends = vulkan-icd-loader: GPU-accelerated local speech model inference
 	conflicts = flow
 	replaces = flow
-	source = https://github.com/Genoux/offhand/releases/download/v0.4.1/offhand-v0.4.1-x86_64-linux.tar.gz
-	sha256sums = 5878a706634b9f99b3b5ba17303ce4e5322cd3415c3b9a50b1be10719675e112
+	source = https://github.com/Genoux/offhand/releases/download/v0.9.1/offhand-v0.9.1-x86_64-linux.tar.gz
+	sha256sums = 6c3d6de55c5c52c3fcbb9cd99f6a32a2568b596227c5ee7d0a853682e7e6c39f
 
 pkgname = offhand
