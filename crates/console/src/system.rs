@@ -63,6 +63,28 @@ use launchd as platform;
 #[cfg(not(target_os = "macos"))]
 use systemd as platform;
 
+#[cfg(target_os = "linux")]
+pub(crate) use systemd::check_input;
+
+pub(crate) fn finish_setup(fresh: bool, show_tray: bool) -> Result<(), String> {
+    service("restart")?;
+    #[cfg(not(target_os = "macos"))]
+    systemd::enable_first_login(fresh, show_tray)?;
+    #[cfg(target_os = "macos")]
+    let _ = fresh;
+    if show_tray {
+        start_tray()?;
+    }
+    if fresh {
+        match std::fs::remove_file(crate::setup::pending_file()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Couldn't finish saving setup ({err}).")),
+        }
+    }
+    Ok(())
+}
+
 use platform::{autostart_enabled_for, control, ensure_running, is_offhand_process, OPENER};
 pub(crate) use platform::{
     channel, default_input, input_sources, installed_binaries, offhand_program, restart_app,

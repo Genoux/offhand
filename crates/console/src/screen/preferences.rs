@@ -123,6 +123,22 @@ impl Console {
                 self.input_hint(),
                 action_msg("Change", false, Message::PickInput),
             ),
+            #[cfg(target_os = "linux")]
+            setting(
+                "Test microphone",
+                if self.checking_input {
+                    "Speak now…"
+                } else {
+                    self.input_check
+                        .as_deref()
+                        .unwrap_or("Speak for two seconds. Audio stays here and is discarded.")
+                },
+                action_msg(
+                    "Test",
+                    false,
+                    (!self.checking_input).then_some(Message::CheckInput),
+                ),
+            ),
             setting(
                 "Play start and stop sounds",
                 "",
