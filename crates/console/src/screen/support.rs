@@ -9,7 +9,7 @@ impl Console {
         use openrouter::Outcome;
         let status = match &self.key_test {
             _ if self.testing_key => "Checking connection…",
-            _ if !self.settings.cleanup_configured => "Local dictation only",
+            _ if !self.settings.cleanup_configured => "Local dictation only. No OpenRouter key.",
             Some(Outcome::Accepted) => "Connected",
             Some(Outcome::Rejected(reason) | Outcome::Unreachable(reason)) => reason.as_str(),
             Some(Outcome::NoKey) => "Local dictation only",

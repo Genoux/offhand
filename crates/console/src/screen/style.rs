@@ -23,7 +23,7 @@ impl Console {
             );
 
             let notice = text(if !self.settings.cleanup_configured {
-                "Cleanup is unavailable. Dictation still works on this device."
+                "No OpenRouter key. Dictation stays local. For optional paid cleanup, set openrouter_key in your private config.toml."
             } else {
                 "Polish and Prompt send text and vocabulary to OpenAI via OpenRouter. Audio stays on this device."
             })

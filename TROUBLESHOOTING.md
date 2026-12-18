@@ -1,5 +1,18 @@
 # Troubleshooting
 
+## Speech setup looks stuck
+
+After the download reaches 100%, Offhand checks the files before starting
+dictation. If you closed the window, reopen Offhand to finish setup. If a
+download is still running, let it finish and choose **Try again**. Offhand
+resumes partial downloads and reuses complete files that pass verification.
+
+On a fresh Linux profile, setup starts dictation and enables it at login
+along with the tray if you use it. Repair preserves your login preferences.
+Local dictation works without an AI key. See **Style** for optional cleanup.
+
+## Check the logs
+
 On Linux, start with the daemon log.
 
 ```bash
@@ -44,6 +57,11 @@ Check **History** first. A “clipboard only” row means Offhand staged the tex
 | `/dev/uinput` not writable | `offhand logs` shows an inject error | Re-run the udev step printed by `packaging/install.sh` |
 
 ## It heard nothing, or the wrong thing
+
+On Linux, open **Settings → Audio → Test microphone** and speak for two
+seconds. The test checks the selected input locally and discards the audio.
+If the input is muted, silent or too quiet, check the input device and its
+level in your system sound settings, then run the test again.
 
 | Symptom | Cause | Fix |
 |---|---|---|
