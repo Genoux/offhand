@@ -14,9 +14,7 @@ post_install() {
 	udevadm control --reload-rules
 	udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc
 	cat <<-'EOF'
-	Start the daemon with:
-
-	  systemctl --user enable --now offhand.service
+	Open Offhand from the application menu to download the speech model and start dictation.
 	EOF
 }
 
