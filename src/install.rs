@@ -186,10 +186,12 @@ fn line(event: &Event) -> String {
 /// stdout and nothing else, so curl's own errors on stderr can never be
 /// mistaken for protocol.
 pub fn to_console(event: Event) {
-    println!("{}", line(&event));
+    // Closing the window drops both pipes. Finish the install unattended.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", line(&event));
     // The window is reading this as it arrives; a block-buffered pipe would
     // deliver the whole install in one burst at the end.
-    let _ = std::io::stdout().flush();
+    let _ = stdout.flush();
 }
 
 /// The terminal's view: a line per file, with the running figure rewritten in
@@ -212,84 +214,134 @@ pub fn to_terminal(event: Event) {
 /// How often a download in flight reports the part file's length.
 const POLL: Duration = Duration::from_millis(250);
 
-/// `base` is how many bytes the whole install had already finished before
-/// this asset started, so `Progress` reports against the total rather than
-/// restarting from zero on every file.
-fn fetch(asset: &Asset, root: &Path, base: u64, report: &mut dyn FnMut(Event)) -> Result<()> {
-    let path = root.join(asset.dest);
-    report(Event::Verifying { asset });
-    if is_installed(&path, asset) {
-        report(Event::Installed { asset });
-        report(Event::Progress {
-            done: base + asset.bytes,
-        });
-        return Ok(());
-    }
+struct InstallLock(std::fs::File);
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        let _ = self.0.unlock();
     }
+}
 
-    // `-C -` resumes from whatever a previous interrupted run left in the part
-    // file, so a killed `offhand install` can pick up where it stopped rather than
-    // refetching 2.4GB from zero.
-    //
-    // `--silent` is load-bearing: the console pipes this process's stderr and
-    // reads it only after exit, so curl's meter filled the 64KB pipe after ~9
-    // minutes of download and curl blocked writing it, freezing the install for
-    // good with no error. The speed floor turns a dead connection into a
-    // failure the console can offer to retry, instead of a ring that never moves.
-    let part = path.with_extension("part");
+fn install_lock(root: &Path) -> Result<InstallLock> {
+    std::fs::create_dir_all(root)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(root.join(".install.lock"))?;
+    lock.try_lock().context(
+        "Speech setup is already running or the model folder cannot be locked. Wait and try again.",
+    )?;
+    Ok(InstallLock(lock))
+}
+
+fn part_ready(part: &Path, asset: &Asset) -> Result<bool> {
+    let size = match std::fs::symlink_metadata(part) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => bail!("Expected a regular file at {}", part.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if size < asset.bytes {
+        return Ok(false);
+    }
+    if size == asset.bytes && sha256(part)? == asset.sha256 {
+        return Ok(true);
+    }
+    std::fs::remove_file(part).with_context(|| format!("discarding invalid {}", part.display()))?;
+    Ok(false)
+}
+
+fn download(asset: &Asset, part: &Path, base: u64, report: &mut dyn FnMut(Event)) -> Result<()> {
     report(Event::Fetching { asset });
-    let mut curl = Command::new("curl")
-        .args(["-fL", "--silent", "--show-error", "-C", "-"])
-        .args(["--speed-limit", "1024", "--speed-time", "60", "-o"])
-        .arg(&part)
+    let mut command = Command::new("curl");
+    command
+        .args(["-q", "-fL", "--silent", "--show-error", "-C", "-"])
+        .args([
+            "--connect-timeout",
+            "20",
+            "--retry",
+            "2",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
+            "-o",
+        ])
+        .arg(part)
         .arg(asset.url())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running curl - is it installed?")?;
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id();
+        // SAFETY: only syscall wrappers run between fork and exec. Recheck the
+        // parent after arming the signal to cover death before prctl.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut curl = command.spawn().context("running curl - is it installed?")?;
+    let mut stderr = curl.stderr.take().expect("piped stderr");
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    });
     let status = loop {
         if let Some(status) = curl.try_wait().context("waiting for curl")? {
             break status;
         }
-        let so_far = std::fs::metadata(&part).map_or(0, |meta| meta.len());
+        let size = std::fs::metadata(part).map_or(0, |meta| meta.len());
         report(Event::Progress {
-            done: base + so_far,
+            done: base + size.min(asset.bytes),
         });
         std::thread::sleep(POLL);
     };
-    if !status.success() {
-        let mut reason = String::new();
-        if let Some(mut stderr) = curl.stderr.take() {
-            let _ = stderr.read_to_string(&mut reason);
-        }
-        bail!("Downloading {} failed: {}", asset.dest, reason.trim());
-    }
-
-    // Verified before the rename, so a truncated or tampered file never lands
-    // at the path the recogniser actually loads from.
+    let reason = errors.join().unwrap_or_default();
     report(Event::Verifying { asset });
-    let downloaded = std::fs::metadata(&part)
-        .with_context(|| format!("checking {}", part.display()))?
-        .len();
-    let hash = if downloaded == asset.bytes {
-        sha256(&part)?
-    } else {
-        String::new()
-    };
-    if downloaded != asset.bytes || hash != asset.sha256 {
-        let _ = std::fs::remove_file(&part);
+    if part_ready(part, asset)? {
+        return Ok(());
+    }
+    if status.code() == Some(33) && part.exists() {
+        std::fs::remove_file(part)?;
         bail!(
-            "{} arrived damaged and was discarded. Try again.",
+            "The server could not resume {}. Retry to download it from the start.",
             asset.dest
         );
     }
+    if !status.success() {
+        bail!("Downloading {} failed: {reason}", asset.dest);
+    }
+    bail!("{} did not pass verification. Try again.", asset.dest)
+}
 
-    std::fs::rename(&part, &path).with_context(|| format!("moving {} into place", asset.dest))?;
+fn fetch(asset: &Asset, root: &Path, base: u64, report: &mut dyn FnMut(Event)) -> Result<()> {
+    let path = root.join(asset.dest);
+    report(Event::Verifying { asset });
+    if !is_installed(&path, asset) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let part = path.with_extension("part");
+        if !part_ready(&part, asset)? {
+            download(asset, &part, base, report)?;
+        }
+        std::fs::rename(&part, &path)
+            .with_context(|| format!("moving {} into place", asset.dest))?;
+    }
     report(Event::Installed { asset });
     report(Event::Progress {
         done: base + asset.bytes,
@@ -343,7 +395,8 @@ fn seed_templates(report: &mut dyn FnMut(Event)) -> Result<()> {
         ),
     ] {
         let written = seed(&path, contents)?;
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "{} {}",
             if written { "wrote" } else { "kept" },
             path.display()
@@ -373,6 +426,7 @@ pub fn plan_reported(report: &mut dyn FnMut(Event)) {
 /// installer and not two that drift.
 pub fn run_reported(report: &mut dyn FnMut(Event)) -> Result<()> {
     let root = models_root();
+    let _lock = install_lock(&root)?;
     plan_reported(report);
     fetch_all_reported(SPEECH, &root, report)?;
     // Seeded after the model, so a download that fails leaves no config
@@ -474,6 +528,56 @@ pub fn report_damage(damaged: &[&Asset], keyboard_granted: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny() -> Asset {
+        Asset {
+            dest: "speech.onnx",
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..SPEECH[0]
+        }
+    }
+
+    #[test]
+    fn a_finished_part_is_verified_locally_without_fetching() {
+        let root = std::env::temp_dir().join(format!("offhand-complete-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let part = root.join("speech.part");
+        std::fs::write(&part, b"abc").unwrap();
+        let mut counters = vec![];
+        fetch(&tiny(), &root, 9, &mut |event| match event {
+            Event::Fetching { .. } => panic!("no request should be made"),
+            Event::Progress { done } => counters.push(done),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(counters.last(), Some(&12));
+        assert_eq!(std::fs::read(root.join("speech.onnx")).unwrap(), b"abc");
+        assert!(!part.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_downloads_resume_but_oversized_or_corrupt_parts_restart() {
+        let part = std::env::temp_dir().join(format!("offhand-resume-{}.part", std::process::id()));
+        for bytes in [b"ab".as_slice(), b"bad", b"oversized"] {
+            std::fs::write(&part, bytes).unwrap();
+            assert!(!part_ready(&part, &tiny()).unwrap());
+            assert_eq!(part.exists(), bytes.len() < 3);
+        }
+    }
+
+    #[test]
+    fn one_installer_owns_the_model_directory_until_it_exits() {
+        let root = std::env::temp_dir().join(format!("offhand-lock-{}", std::process::id()));
+        let guard = install_lock(&root).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(install_lock(&root).is_err());
+        drop(guard);
+        drop(install_lock(&root).unwrap());
+        drop(inherited);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn seeding_never_overwrites_what_is_already_there() {
