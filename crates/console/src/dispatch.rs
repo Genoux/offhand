@@ -267,6 +267,9 @@ impl Console {
                     }
                 }
                 match self.install_problem() {
+                    // A detached install can leave a whole model with login
+                    // setup still pending. Verify it before starting services.
+                    _ if self.fresh_install => {}
                     None => {
                         self.section = Section::Settings;
                         return Task::none();
@@ -314,7 +317,10 @@ impl Console {
                 };
                 state.starting_daemon = false;
                 match result {
-                    Ok(()) => state.daemon_started = true,
+                    Ok(()) => {
+                        self.fresh_install = false;
+                        state.daemon_started = true;
+                    }
                     Err(err) => {
                         state.start_error = Some(err);
                         if self.daemon.activity == daemon::Activity::Starting {
@@ -365,7 +371,34 @@ impl Console {
             Message::Duck(value) => {
                 return self.edit(Edit::Duck(value));
             }
+            #[cfg(target_os = "linux")]
+            Message::CheckInput => {
+                if self.checking_input {
+                    return Task::none();
+                }
+                self.checking_input = true;
+                self.input_check = None;
+                let input = self.settings.input_device.clone();
+                return Task::perform(
+                    async move {
+                        let report = system::check_input(input.as_deref());
+                        (input, report)
+                    },
+                    |(input, report)| Message::InputChecked(input, report),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            Message::InputChecked(input, report) => {
+                self.checking_input = false;
+                if input == self.settings.input_device {
+                    self.input_check = Some(report);
+                }
+            }
             Message::InputDevice(name) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.input_check = None;
+                }
                 // Fades out rather than snapping: the row behind updates on the
                 // same frame, so the dialog leaving is what shows the choice
                 // landing instead of hiding it.

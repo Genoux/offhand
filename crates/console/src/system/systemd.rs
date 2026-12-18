@@ -479,3 +479,120 @@ Source #6133567
         }
     }
 }
+
+fn login_units(fresh: bool, show_tray: bool) -> &'static [&'static str] {
+    match (fresh, show_tray) {
+        (false, _) => &[],
+        (true, false) => &["offhand.service"],
+        (true, true) => &["offhand.service", "offhand-tray.service"],
+    }
+}
+
+pub(super) fn enable_first_login(fresh: bool, show_tray: bool) -> Result<(), String> {
+    let units = login_units(fresh, show_tray);
+    if !units.is_empty() {
+        let mut args = vec!["--user", "enable"];
+        args.extend_from_slice(units);
+        require_success("systemctl", &args, "Could not enable Offhand at login")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_input(source: Option<&str>) -> String {
+    let default;
+    let source = match source {
+        Some(name) => name,
+        None => {
+            let Some(output) = run("pactl", &["get-default-source"]) else {
+                return "Could not check the default input.".into();
+            };
+            default = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            &default
+        }
+    };
+    if source.is_empty() || source.ends_with(".monitor") {
+        return "Choose a microphone first.".into();
+    }
+    let Some(mute) = run("env", &["LC_ALL=C", "pactl", "get-source-mute", source])
+        .filter(|output| output.status.success())
+    else {
+        return "Microphone unavailable. Choose another input.".into();
+    };
+    if String::from_utf8_lossy(&mute.stdout).trim() == "Mute: yes" {
+        return input_report(true, &[]);
+    }
+    let capture = run_for(
+        "timeout",
+        &[
+            "-k",
+            "1",
+            "2",
+            "parec",
+            "--raw",
+            "--format=s16le",
+            "--rate=16000",
+            "--channels=1",
+            "--latency-msec=50",
+            "--device",
+            source,
+        ],
+        Duration::from_secs(4),
+    );
+    let samples = capture
+        .as_ref()
+        .filter(|output| output.status.code() == Some(124))
+        .map_or(&[][..], |output| output.stdout.as_slice());
+    input_report(false, samples)
+}
+
+fn input_report(muted: bool, samples: &[u8]) -> String {
+    if muted {
+        return "Microphone muted. Unmute it in Sound settings.".into();
+    }
+    if samples.len() < 3200 {
+        return "Microphone unavailable. Choose another input.".into();
+    }
+    let rms = samples
+        .chunks_exact(2)
+        .map(|sample| {
+            let value = i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0;
+            value * value
+        })
+        .sum::<f32>()
+        / (samples.len() / 2) as f32;
+    if rms == 0.0 {
+        return "No signal. Check the microphone and input device.".into();
+    }
+    let db = 10.0 * rms.log10();
+    if db < -46.0 {
+        format!("Low signal ({db:.0} dBFS). Move closer or raise the input level.")
+    } else {
+        format!("Signal detected ({db:.0} dBFS).")
+    }
+}
+
+#[cfg(test)]
+mod first_launch_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_setup_enables_only_the_requested_services() {
+        assert_eq!(
+            login_units(true, true),
+            &["offhand.service", "offhand-tray.service"]
+        );
+        assert_eq!(login_units(true, false), &["offhand.service"]);
+        assert!(login_units(false, true).is_empty());
+        assert!(login_units(false, false).is_empty());
+    }
+
+    #[test]
+    fn microphone_check_distinguishes_mute_silence_and_low_levels() {
+        assert!(input_report(true, &[]).contains("muted"));
+        assert!(input_report(false, &[]).contains("unavailable"));
+        let sample = |value: i16| value.to_le_bytes().repeat(16000);
+        assert!(input_report(false, &sample(0)).contains("No signal"));
+        assert!(input_report(false, &sample(12)).contains("Low signal"));
+        assert!(input_report(false, &sample(8000)).contains("dBFS"));
+    }
+}

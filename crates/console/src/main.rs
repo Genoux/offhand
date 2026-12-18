@@ -294,6 +294,10 @@ enum Message {
     InputDevice(Option<String>),
     /// Open the microphone dialog. See `mic_dialog`.
     PickInput,
+    #[cfg(target_os = "linux")]
+    CheckInput,
+    #[cfg(target_os = "linux")]
+    InputChecked(Option<String>, String),
     /// Dismiss it without choosing - the close button, or a click on the veil.
     ClosePicker,
     Sound(bool),
@@ -414,6 +418,11 @@ struct Console {
     /// The microphone dialog while it is on screen or on its way off, `None`
     /// once it is gone. See [`Picker`].
     picking_input: Option<Picker>,
+    #[cfg(target_os = "linux")]
+    input_check: Option<String>,
+    #[cfg(target_os = "linux")]
+    checking_input: bool,
+    fresh_install: bool,
     entries: Vec<history::Entry>,
     /// Which row was last copied and when, so its button can say so and then
     /// go back to saying what it does.
@@ -482,7 +491,8 @@ impl Console {
 
         let settings = settings::Settings::load().unwrap_or_default();
         let health = system::startup_health();
-        let first_run = model_is_broken(health);
+        let pending = setup::pending_file().is_file();
+        let first_run = pending || model_is_broken(health);
         let cleanup_selection = settings::Cleanup::ALL.map(|level| {
             motion::Transition::new(if settings.effective_cleanup() == level {
                 1.0
@@ -513,6 +523,14 @@ impl Console {
                 input: None,
                 sources: Vec::new(),
                 picking_input: None,
+                #[cfg(target_os = "linux")]
+                input_check: None,
+                #[cfg(target_os = "linux")]
+                checking_input: false,
+                fresh_install: pending
+                    || (first_run
+                        && !settings::config_path().exists()
+                        && !offhand_paths::history_file().exists()),
                 entries,
                 copied: None,
                 entry_menu: None,
@@ -734,7 +752,7 @@ impl Console {
             return Task::none();
         }
         state.spawned = true;
-        Task::run(setup::install(), Message::SetupEvent)
+        Task::run(setup::install(self.fresh_install), Message::SetupEvent)
     }
 
     fn setup_usable(&mut self) -> Task<Message> {
@@ -750,7 +768,7 @@ impl Console {
         // paused frames. Only the fade needs to wait for the ring.
         if !state.daemon_started {
             let activity = self.daemon.activity;
-            if !state.fetching && activity != daemon::Activity::Offline {
+            if !self.fresh_install && !state.fetching && activity != daemon::Activity::Offline {
                 state.daemon_started = true;
             } else if matches!(
                 activity,
@@ -761,7 +779,12 @@ impl Console {
                 state.starting_daemon = true;
                 // A fresh socket snapshot can arrive before the restart returns.
                 self.daemon.activity = daemon::Activity::Starting;
-                return Task::perform(async { system::service("restart") }, Message::SetupStarted);
+                let fresh = self.fresh_install;
+                let tray = self.settings.show_tray;
+                return Task::perform(
+                    async move { system::finish_setup(fresh, tray) },
+                    Message::SetupStarted,
+                );
             }
         }
         if state.finished() && self.fading.is_none() {
@@ -947,6 +970,36 @@ mod tests {
     };
     use crate::daemon;
     use crate::theme::STARTING;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_previous_microphone_cannot_replace_the_new_inputs_result() {
+        use super::{Console, Message};
+        let (mut console, _) = Console::new();
+        console.settings.input_device = Some("before".into());
+        assert!(console.update(Message::CheckInput).units() > 0);
+        assert_eq!(console.update(Message::CheckInput).units(), 0);
+        let _ = console.update(Message::InputDevice(Some("after".into())));
+        let _ = console.update(Message::InputChecked(Some("before".into()), "stale".into()));
+        assert!(console.input_check.is_none());
+        assert!(!console.checking_input);
+    }
+
+    #[test]
+    fn reopening_a_finished_background_download_completes_first_setup() {
+        use super::{system, Console, Message};
+        let (mut console, _) = Console::new();
+        console.fresh_install = true;
+        console.showing_setup = true;
+        console.download = None;
+        console.health = Some(system::Health {
+            damaged: 0,
+            keyboard_granted: false,
+        });
+        let _ = console.update(Message::BeginSetup);
+        assert!(console.download.is_some());
+        assert!(!console.granting_keyboard);
+    }
 
     #[test]
     fn completed_install_starts_without_frames_and_preserves_a_fast_ready_snapshot() {

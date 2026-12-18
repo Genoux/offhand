@@ -51,6 +51,12 @@ pub enum Event {
     Failed(String),
 }
 
+// The installer can finish and seed a config after the window exits.
+// Remember that this was first setup until the services are ready.
+pub fn pending_file() -> std::path::PathBuf {
+    offhand_paths::data_dir().join(".setup-pending")
+}
+
 /// Run the installer and stream what it says.
 ///
 /// Same shape as `daemon::stream`: a blocking read on its own thread feeding an
@@ -65,10 +71,22 @@ pub enum Event {
 /// unattended: the fetch is idempotent and `curl -C -` resumes, so an orphaned
 /// install completing the thing Offhand actually needs is the outcome, not a
 /// leak to guard against.
-pub fn install() -> impl iced::futures::Stream<Item = Event> {
+pub fn install(fresh: bool) -> impl iced::futures::Stream<Item = Event> {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
 
     std::thread::spawn(move || {
+        if fresh {
+            let mark = std::fs::create_dir_all(offhand_paths::data_dir())
+                .and_then(|_| std::fs::File::create_new(pending_file()));
+            if let Err(err) = mark {
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = tx.unbounded_send(Event::Failed(format!(
+                        "Couldn't save setup progress ({err})."
+                    )));
+                    return;
+                }
+            }
+        }
         let mut command = Command::new(crate::system::offhand_program());
         command.args(["install", "--porcelain"]);
         let result = run_installer(&mut command, |event| {
