@@ -1,5 +1,5 @@
 use super::{Job, Live, Session};
-use crate::{audio, history, inject, refine, status, stt, wav};
+use crate::{audio, history, inject, notify, refine, status, stt, wav};
 use anyhow::Result;
 use std::time::Instant;
 
@@ -10,6 +10,40 @@ pub(super) struct Take {
     stopped: Instant,
     queued: Instant,
     started: Instant,
+}
+
+fn missed_speech(spoken: f32, rms: f32, voice: bool) -> Option<(&'static str, &'static str)> {
+    // A tap plus pre-roll and release tail can span half a second without speech.
+    if spoken < 0.75 {
+        return None;
+    }
+    Some(if rms == 0.0 {
+        (
+            "No microphone signal",
+            "Check mute and test your microphone in Offhand Settings.",
+        )
+    } else if rms < audio::SILENCE_RMS {
+        (
+            "Microphone level is low",
+            "Move closer or test the selected input in Offhand Settings.",
+        )
+    } else if voice {
+        (
+            "No words recognized",
+            "Audio came through. Try speaking again.",
+        )
+    } else {
+        (
+            "No speech detected",
+            "Check the selected microphone in Offhand Settings.",
+        )
+    })
+}
+
+fn explain_miss(spoken: f32, rms: f32, voice: bool) {
+    if let Some((summary, detail)) = missed_speech(spoken, rms, voice) {
+        notify::warning(summary, detail);
+    }
 }
 
 pub(super) fn recognize(engine: &mut stt::Stt, job: Job, live: &Live) -> Result<Option<Take>> {
@@ -27,6 +61,7 @@ pub(super) fn recognize(engine: &mut stt::Stt, job: Job, live: &Live) -> Result<
     let level = format!("peak {peak:.3} rms {rms:.4}");
 
     if !audio::sounds_like_speech(&samples) {
+        explain_miss(spoken, rms, false);
         eprintln!(
             "({spoken:.1}s, {level}, no voice - skipped: swing {:.1}x)",
             audio::swing(&samples)
@@ -61,6 +96,7 @@ pub(super) fn recognize(engine: &mut stt::Stt, job: Job, live: &Live) -> Result<
     };
     let transcribed = started.elapsed();
     if text.is_empty() || refine::is_only_filler(&text) {
+        explain_miss(spoken, rms, true);
         eprintln!("({spoken:.1}s, {level}, no words - skipped)");
         return Ok(None);
     }
@@ -227,6 +263,27 @@ mod tests {
     use super::*;
     use history::Delivery;
     use inject::Failure;
+
+    #[test]
+    fn skipped_dictations_explain_silence_low_levels_and_missing_words() {
+        assert!(missed_speech(0.3, 0.0, false).is_none());
+        assert_eq!(
+            missed_speech(1.0, 0.0, false).unwrap().0,
+            "No microphone signal"
+        );
+        assert_eq!(
+            missed_speech(1.0, 0.001, true).unwrap().0,
+            "Microphone level is low"
+        );
+        assert_eq!(
+            missed_speech(1.0, 0.04, false).unwrap().0,
+            "No speech detected"
+        );
+        assert_eq!(
+            missed_speech(1.0, 0.04, true).unwrap().0,
+            "No words recognized"
+        );
+    }
 
     #[test]
     fn only_connection_failures_use_local_polish() {
