@@ -12,7 +12,7 @@ license=('MIT')
 # crate dlopens libwayland-client.so at runtime instead of linking it, which
 # static NEEDED-entry scanning can't see, but the daemon genuinely requires
 # it to reach the compositor.
-depends=('alsa-lib' 'wayland' 'hicolor-icon-theme')
+depends=('alsa-lib' 'wayland' 'hicolor-icon-theme' 'curl' 'libpulse')
 optdepends=('vulkan-icd-loader: GPU-accelerated local speech model inference')
 # The same program under its former name, owning the same job.
 replaces=('flow')
