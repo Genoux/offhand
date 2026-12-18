@@ -475,6 +475,7 @@ pub fn is_terminal_class(class: &str) -> bool {
         "foot",
         "footclient",
         "ghostty",
+        "herdr-app",
         "wezterm",
         "konsole",
         "xterm",

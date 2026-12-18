@@ -43,6 +43,21 @@ fn terminal_classes_are_recognised() {
 }
 
 #[test]
+fn herdr_routes_text_paste_through_the_terminal() {
+    let window = r#"{"class":"herdr-app","title":"Antigravity"}"#;
+    let class = offhand::inject::parse_focused_class(window).unwrap();
+    let chord = offhand::inject::paste_keys(offhand::inject::is_terminal_class(&class));
+    assert_eq!(
+        chord,
+        [
+            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_LEFTSHIFT,
+            KeyCode::KEY_V
+        ]
+    );
+}
+
+#[test]
 fn non_terminals_do_not_get_the_terminal_chord() {
     // Substring matching would misfire on any of these; the ends_with-on-dot
     // rule is what keeps them safe.
